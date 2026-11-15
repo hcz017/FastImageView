@@ -48,6 +48,26 @@ struct AppTheme {
         ratingBadgeColor
     }
 
+    // MARK: 动效（视图统一引用，不写字面量时长）
+    let animationFast = Animation.easeOut(duration: 0.15)
+    let animationMedium = Animation.easeOut(duration: 0.2)
+
+    // MARK: 缩略图卡片
+    /// 常驻 hairline 内描边，白色/浅色图片在背景上也有边界。
+    let tileStroke = Color.primary.opacity(0.08)
+    let tileShadow = Color.black.opacity(0.08)
+    let tileShadowRadius: CGFloat = 4
+    let tileShadowY: CGFloat = 2
+    let tileShadowHover = Color.black.opacity(0.16)
+    let tileShadowHoverRadius: CGFloat = 8
+    let tileShadowHoverY: CGFloat = 4
+    /// 悬停时缩略图轻微放大。
+    let hoverScale: CGFloat = 1.02
+
+    // MARK: 格式徽标
+    /// 毛玻璃徽标上的彩色圆点直径。
+    let badgeDotSize: CGFloat = 6
+
     // MARK: 颜色
     let thumbnailPlaceholder = Color.gray.opacity(0.15)
     let recentRowFill = Color.gray.opacity(0.08)
@@ -56,7 +76,8 @@ struct AppTheme {
     let selectionStroke = Color.accentColor
     let selectionStrokeWidth: CGFloat = 2
     let hoverStroke = Color.primary.opacity(0.18)
-    let viewerCanvas = Color(nsColor: .underPageBackgroundColor)
+    /// 大图/对比模式背景：近黑让照片成为视觉中心；Light/Dark 通用。
+    let viewerCanvas = Color(red: 0.11, green: 0.11, blue: 0.12)
     /// 大图拍摄信息浮层略透明，避免完全挡住画面。
     let captureInfoFill = Color(nsColor: .windowBackgroundColor).opacity(0.80)
 
@@ -83,6 +104,28 @@ struct AppTheme {
 
     func badgeForeground(for format: ImageFormat) -> Color {
         format.isRaw ? .black.opacity(0.85) : .white
+    }
+
+    /// 格式圆点纯色，供毛玻璃徽标使用；色板与 badgeBackground 一致但不含整体透明度。
+    func badgeColor(for format: ImageFormat) -> Color {
+        switch format {
+        case .jpeg:
+            return Color(red: 0.18, green: 0.42, blue: 0.86)
+        case .png:
+            return Color(red: 0.12, green: 0.55, blue: 0.36)
+        case .heic:
+            return Color(red: 0.45, green: 0.28, blue: 0.78)
+        case .gif:
+            return Color(red: 0.78, green: 0.22, blue: 0.48)
+        case .tiff:
+            return Color(red: 0.12, green: 0.52, blue: 0.58)
+        case .webp:
+            return Color(red: 0.18, green: 0.58, blue: 0.72)
+        case .bmp:
+            return Color(red: 0.35, green: 0.40, blue: 0.52)
+        case .nef, .nrw, .cr2, .cr3, .arw, .sr2, .srf, .raf, .orf, .rw2, .dng, .pef:
+            return .orange
+        }
     }
 }
 
