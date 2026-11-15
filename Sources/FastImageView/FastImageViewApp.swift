@@ -104,12 +104,10 @@ struct FastImageViewApp: App {
                     }
                 }
                 .disabled(model.mode != .viewer && model.mode != .compare)
-                Menu("外观") {
-                    Picker("外观", selection: $appearance) {
-                        Text("跟随系统").tag(AppearancePreference.system.rawValue)
-                        Text("浅色").tag(AppearancePreference.light.rawValue)
-                        Text("深色").tag(AppearancePreference.dark.rawValue)
-                    }
+                Picker("外观", selection: $appearance) {
+                    Text("跟随系统").tag(AppearancePreference.system.rawValue)
+                    Text("浅色").tag(AppearancePreference.light.rawValue)
+                    Text("深色").tag(AppearancePreference.dark.rawValue)
                 }
             }
             CommandGroup(replacing: .appInfo) {
