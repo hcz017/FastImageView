@@ -1033,7 +1033,7 @@ struct ContentView: View {
                         .multilineTextAlignment(.leading)
                         .padding(.horizontal, theme.spacingMD)
                         .padding(.vertical, theme.spacingSM)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: theme.radiusSmall))
+                        .background(theme.captureInfoFill, in: RoundedRectangle(cornerRadius: theme.radiusSmall))
                         .frame(maxWidth: theme.captureInfoMaxWidth, alignment: .leading)
                         .fixedSize(horizontal: true, vertical: true)
                         .padding(theme.spacingLG)
