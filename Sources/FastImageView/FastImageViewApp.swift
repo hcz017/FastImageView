@@ -104,7 +104,7 @@ struct FastImageViewApp: App {
                     }
                 }
                 .disabled(model.mode != .viewer && model.mode != .compare)
-                Picker("外观", selection: $appearance) {
+                Picker("主题", selection: $appearance) {
                     Text("跟随系统").tag(AppearancePreference.system.rawValue)
                     Text("浅色").tag(AppearancePreference.light.rawValue)
                     Text("深色").tag(AppearancePreference.dark.rawValue)
@@ -120,7 +120,7 @@ struct FastImageViewApp: App {
 
         Settings {
             Form {
-                Picker("外观", selection: $appearance) {
+                Picker("主题", selection: $appearance) {
                     Text("跟随系统").tag(AppearancePreference.system.rawValue)
                     Text("浅色").tag(AppearancePreference.light.rawValue)
                     Text("深色").tag(AppearancePreference.dark.rawValue)
