@@ -75,8 +75,7 @@ struct AppTheme {
     let selectionFill = Color.accentColor.opacity(0.18)
     let selectionStroke = Color.accentColor
     let selectionStrokeWidth: CGFloat = 2
-    /// 大图/对比模式背景：近黑让照片成为视觉中心；Light/Dark 通用。
-    let viewerCanvas = Color(red: 0.11, green: 0.11, blue: 0.12)
+    let viewerCanvas = Color(nsColor: .underPageBackgroundColor)
     /// 大图拍摄信息浮层使用 .regularMaterial，随系统外观自适应。
 
     /// 格式圆点纯色，供毛玻璃徽标使用。
