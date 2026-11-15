@@ -6,6 +6,16 @@ import FastImageViewCore
 struct FastImageViewApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var model = BrowserModel.live()
+    @AppStorage(AppearancePreference.defaultsKey) private var appearance = AppearancePreference.system.rawValue
+
+    /// system 返回 nil，窗口跟随系统外观。
+    private var preferredScheme: ColorScheme? {
+        switch AppearancePreference(rawValue: appearance) {
+        case .light: return .light
+        case .dark: return .dark
+        default: return nil
+        }
+    }
 
     init() {
         // `swift run` 启动的是裸可执行文件，没有 app bundle。
@@ -21,6 +31,7 @@ struct FastImageViewApp: App {
         Window("FastImageView", id: "browser") {
             ContentView(model: model)
                 .environment(\.appTheme, AppTheme())
+                .preferredColorScheme(preferredScheme)
                 .background(SingleWindow())
                 .onAppear { appDelegate.attach(model) }
         }
@@ -93,6 +104,13 @@ struct FastImageViewApp: App {
                     }
                 }
                 .disabled(model.mode != .viewer && model.mode != .compare)
+                Menu("外观") {
+                    Picker("外观", selection: $appearance) {
+                        Text("跟随系统").tag(AppearancePreference.system.rawValue)
+                        Text("浅色").tag(AppearancePreference.light.rawValue)
+                        Text("深色").tag(AppearancePreference.dark.rawValue)
+                    }
+                }
             }
             CommandGroup(replacing: .appInfo) {
                 Button("关于 FastImageView") { showAbout() }
@@ -100,6 +118,19 @@ struct FastImageViewApp: App {
             CommandGroup(replacing: .help) {
                 Button("键盘快捷键…") { showShortcutsHelp() }
             }
+        }
+
+        Settings {
+            Form {
+                Picker("外观", selection: $appearance) {
+                    Text("跟随系统").tag(AppearancePreference.system.rawValue)
+                    Text("浅色").tag(AppearancePreference.light.rawValue)
+                    Text("深色").tag(AppearancePreference.dark.rawValue)
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding()
+            .frame(width: 320)
         }
     }
 }
