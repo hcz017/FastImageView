@@ -1326,16 +1326,18 @@ struct ContentView: View {
     }
 
     private func formatBadge(_ format: ImageFormat) -> some View {
-        Text(format.badge)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(theme.badgeForeground(for: format))
-            .padding(.horizontal, theme.spacingXS)
-            .frame(height: theme.badgeHeight)
-            .background(
-                theme.badgeBackground(for: format),
-                in: RoundedRectangle(cornerRadius: theme.radiusBadge)
-            )
-            .padding(theme.spacingXS)
+        HStack(spacing: theme.spacingXS) {
+            Circle()
+                .fill(theme.badgeColor(for: format))
+                .frame(width: theme.badgeDotSize, height: theme.badgeDotSize)
+            Text(format.badge)
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, theme.spacingSM)
+        .frame(height: theme.badgeHeight)
+        .background(.thinMaterial, in: Capsule())
+        .padding(theme.spacingXS)
     }
 
     @ViewBuilder

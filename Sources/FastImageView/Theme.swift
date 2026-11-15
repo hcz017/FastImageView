@@ -81,32 +81,7 @@ struct AppTheme {
     /// 大图拍摄信息浮层略透明，避免完全挡住画面。
     let captureInfoFill = Color(nsColor: .windowBackgroundColor).opacity(0.80)
 
-    func badgeBackground(for format: ImageFormat) -> Color {
-        switch format {
-        case .jpeg:
-            return Color(red: 0.18, green: 0.42, blue: 0.86).opacity(0.80)
-        case .png:
-            return Color(red: 0.12, green: 0.55, blue: 0.36).opacity(0.80)
-        case .heic:
-            return Color(red: 0.45, green: 0.28, blue: 0.78).opacity(0.80)
-        case .gif:
-            return Color(red: 0.78, green: 0.22, blue: 0.48).opacity(0.80)
-        case .tiff:
-            return Color(red: 0.12, green: 0.52, blue: 0.58).opacity(0.80)
-        case .webp:
-            return Color(red: 0.18, green: 0.58, blue: 0.72).opacity(0.80)
-        case .bmp:
-            return Color(red: 0.35, green: 0.40, blue: 0.52).opacity(0.80)
-        case .nef, .nrw, .cr2, .cr3, .arw, .sr2, .srf, .raf, .orf, .rw2, .dng, .pef:
-            return Color.orange.opacity(0.80)
-        }
-    }
-
-    func badgeForeground(for format: ImageFormat) -> Color {
-        format.isRaw ? .black.opacity(0.85) : .white
-    }
-
-    /// 格式圆点纯色，供毛玻璃徽标使用；色板与 badgeBackground 一致但不含整体透明度。
+    /// 格式圆点纯色，供毛玻璃徽标使用。
     func badgeColor(for format: ImageFormat) -> Color {
         switch format {
         case .jpeg:
