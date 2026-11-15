@@ -637,6 +637,7 @@ struct ContentView: View {
 
     private func cell(_ file: ImageFile) -> some View {
         let selected = isSelected(file)
+        let hovered = hoveredURL == file.url
         return VStack(spacing: theme.spacingSM) {
             ZStack {
                 theme.thumbnailPlaceholder
@@ -646,6 +647,10 @@ struct ContentView: View {
             .aspectRatio(theme.tileAspectRatio, contentMode: .fit)
             .frame(maxWidth: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: theme.radiusSmall))
+            .overlay {
+                RoundedRectangle(cornerRadius: theme.radiusSmall)
+                    .strokeBorder(theme.tileStroke, lineWidth: 1)
+            }
             .overlay(alignment: .bottomLeading) {
                 formatBadge(file.format)
             }
@@ -658,12 +663,18 @@ struct ContentView: View {
             .overlay {
                 RoundedRectangle(cornerRadius: theme.radiusSmall)
                     .strokeBorder(
-                        selected
-                            ? theme.selectionStroke
-                            : (hoveredURL == file.url ? theme.hoverStroke : .clear),
-                        lineWidth: selected ? theme.selectionStrokeWidth : 1
+                        selected ? theme.selectionStroke : .clear,
+                        lineWidth: theme.selectionStrokeWidth
                     )
             }
+            .scaleEffect(hovered && !selected ? theme.hoverScale : 1)
+            .shadow(
+                color: hovered ? theme.tileShadowHover : theme.tileShadow,
+                radius: hovered ? theme.tileShadowHoverRadius : theme.tileShadowRadius,
+                y: hovered ? theme.tileShadowHoverY : theme.tileShadowY
+            )
+            .animation(theme.animationFast, value: hovered)
+            .animation(theme.animationMedium, value: model.cachedThumbnail(file) != nil)
             Text(file.filename)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -1307,7 +1318,10 @@ struct ContentView: View {
         if file.iCloudState == .notDownloaded {
             thumbnailLabel(model.isCloudDownloading(file.url) ? "下载中…" : "未下载")
         } else if let image = model.cachedThumbnail(file) {
-            Image(decorative: image, scale: 1).resizable().scaledToFit()
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .scaledToFit()
+                .transition(.opacity)
         } else if model.failed(file.url) {
             thumbnailLabel("无法打开")
                 .onAppear { model.noteUnavailable(file.url) }
