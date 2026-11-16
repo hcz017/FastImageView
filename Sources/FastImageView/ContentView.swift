@@ -8,7 +8,6 @@ struct ContentView: View {
     @Environment(\.appTheme) private var theme
     @Bindable var model: BrowserModel
     @State private var scroll = ScrollAccumulator()
-    @State private var hoveredURL: URL?
     @State private var viewerHovered = false
     @State private var retainedViewerImage: CGImage?
     @State private var dropTargeted = false
@@ -637,86 +636,7 @@ struct ContentView: View {
     }
 
     private func cell(_ file: ImageFile) -> some View {
-        let selected = isSelected(file)
-        let hovered = hoveredURL == file.url
-        return VStack(spacing: theme.spacingSM) {
-            ZStack {
-                theme.thumbnailPlaceholder
-                thumbnail(file)
-                    .scaledToFit()
-            }
-            .aspectRatio(theme.tileAspectRatio, contentMode: .fit)
-            .frame(maxWidth: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: theme.radiusSmall))
-            .overlay {
-                RoundedRectangle(cornerRadius: theme.radiusSmall)
-                    .strokeBorder(theme.tileStroke, lineWidth: 1)
-            }
-            .overlay(alignment: .bottomLeading) {
-                formatBadge(file.format)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if let level = model.rating(for: file) {
-                    RatingBadge(level: level)
-                        .padding(theme.spacingXS)
-                }
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: theme.radiusSmall)
-                    .strokeBorder(
-                        selected ? theme.selectionStroke : .clear,
-                        lineWidth: theme.selectionStrokeWidth
-                    )
-            }
-            .scaleEffect(hovered && !selected ? theme.hoverScale : 1)
-            .shadow(
-                color: hovered ? theme.tileShadowHover : theme.tileShadow,
-                radius: hovered ? theme.tileShadowHoverRadius : theme.tileShadowRadius,
-                y: hovered ? theme.tileShadowHoverY : theme.tileShadowY
-            )
-            .animation(theme.animationFast, value: hovered)
-            .animation(theme.animationMedium, value: model.cachedThumbnail(file) != nil)
-            Text(file.filename)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .font(.caption)
-                .fontWeight(selected ? .medium : .regular)
-                .foregroundStyle(selected ? .primary : .secondary)
-                .help(file.filename)
-        }
-        .padding(theme.spacingXS)
-        .contentShape(Rectangle())
-        .background(selected ? theme.selectionFill : Color.clear, in: RoundedRectangle(cornerRadius: theme.radiusLarge))
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .overlay {
-            ClickCountCatcher(
-                onClick: { clickCount, flags in
-                    resignSearchFocus()
-                    let gesture: SelectionGesture
-                    if flags.contains(.command) {
-                        gesture = .toggle
-                    } else if flags.contains(.shift) {
-                        gesture = .extend
-                    } else {
-                        gesture = .only
-                    }
-                    model.select(url: file.url, gesture: gesture)
-                    if clickCount >= 2, gesture == .only {
-                        model.openViewer(screenLongEdge: screenLongEdge())
-                    }
-                },
-                onHover: { hovering in
-                    if hovering {
-                        hoveredURL = file.url
-                    } else if hoveredURL == file.url {
-                        hoveredURL = nil
-                    }
-                },
-                makeMenu: { makeContextMenu(for: file) }
-            )
-        }
-        .onAppear { model.thumbnailRequest(file) }
-        .onDisappear { model.thumbnailRelease(file) }
+        GridCell(model: model, file: file) { makeContextMenu(for: file) }
     }
 
     private func isSelected(_ file: ImageFile) -> Bool {
@@ -1309,53 +1229,6 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private func thumbnail(_ file: ImageFile) -> some View {
-        let _ = model.renderGeneration
-        thumbnailContent(file)
-    }
-
-    @ViewBuilder
-    private func thumbnailContent(_ file: ImageFile) -> some View {
-        if file.iCloudState == .notDownloaded {
-            thumbnailLabel(model.isCloudDownloading(file.url) ? "下载中…" : "未下载")
-        } else if let image = model.cachedThumbnail(file) {
-            Image(decorative: image, scale: 1)
-                .resizable()
-                .scaledToFit()
-                .transition(.opacity)
-        } else if model.failed(file.url) {
-            thumbnailLabel("无法打开")
-                .onAppear { model.noteUnavailable(file.url) }
-        } else {
-            thumbnailLabel(" ")
-        }
-    }
-
-    private func thumbnailLabel(_ text: String) -> some View {
-        ZStack {
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func formatBadge(_ format: ImageFormat) -> some View {
-        HStack(spacing: theme.spacingXS) {
-            Circle()
-                .fill(theme.badgeColor(for: format))
-                .frame(width: theme.badgeDotSize, height: theme.badgeDotSize)
-            Text(format.badge)
-                .font(.caption2.weight(.semibold))
-        }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, theme.spacingSM)
-        .frame(height: theme.badgeHeight)
-        .background(.thinMaterial, in: Capsule())
-        .padding(theme.spacingXS)
-    }
-
-    @ViewBuilder
     private var toastView: some View {
         if let toast = toasts.current {
             HStack(spacing: theme.spacingMD) {
@@ -1662,12 +1535,172 @@ func screenLongEdge() -> Int {
 }
 
 /// Captures AppKit `mouseDown` so `NSEvent.clickCount` distinguishes single vs double click immediately.
+/// 网格格子独立订阅自己的状态。悬停和单张缩略图完成都不再让整屏重绘。
+private struct GridCell: View {
+    @Environment(\.appTheme) private var theme
+    @Bindable var model: BrowserModel
+    let file: ImageFile
+    var makeMenu: () -> NSMenu
+    @State private var hovered = false
+
+    var body: some View {
+        let selected = isSelected
+        VStack(spacing: theme.spacingSM) {
+            ZStack {
+                theme.thumbnailPlaceholder
+                GridThumbnail(model: model, file: file)
+                    .scaledToFit()
+            }
+            .aspectRatio(theme.tileAspectRatio, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: theme.radiusSmall))
+            .overlay {
+                RoundedRectangle(cornerRadius: theme.radiusSmall)
+                    .strokeBorder(theme.tileStroke, lineWidth: 1)
+            }
+            .overlay(alignment: .bottomLeading) {
+                formatBadge(file.format)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let level = model.rating(for: file) {
+                    RatingBadge(level: level)
+                        .padding(theme.spacingXS)
+                }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: theme.radiusSmall)
+                    .strokeBorder(
+                        selected ? theme.selectionStroke : .clear,
+                        lineWidth: theme.selectionStrokeWidth
+                    )
+            }
+            .scaleEffect(hovered && !selected ? theme.hoverScale : 1)
+            .compositingGroup()
+            .shadow(
+                color: hovered ? theme.tileShadowHover : theme.tileShadow,
+                radius: hovered ? theme.tileShadowHoverRadius : theme.tileShadowRadius,
+                y: hovered ? theme.tileShadowHoverY : theme.tileShadowY
+            )
+            .animation(theme.animationFast, value: hovered)
+            Text(file.filename)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .font(.caption)
+                .fontWeight(selected ? .medium : .regular)
+                .foregroundStyle(selected ? .primary : .secondary)
+                .help(file.filename)
+        }
+        .padding(theme.spacingXS)
+        .contentShape(Rectangle())
+        .background(selected ? theme.selectionFill : Color.clear, in: RoundedRectangle(cornerRadius: theme.radiusLarge))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .overlay {
+            ClickCountCatcher(
+                onClick: { clickCount, flags in
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    let gesture: SelectionGesture
+                    if flags.contains(.command) {
+                        gesture = .toggle
+                    } else if flags.contains(.shift) {
+                        gesture = .extend
+                    } else {
+                        gesture = .only
+                    }
+                    model.select(url: file.url, gesture: gesture)
+                    if clickCount >= 2, gesture == .only {
+                        model.openViewer(screenLongEdge: screenLongEdge())
+                    }
+                },
+                onHover: { hovering in
+                    hovered = hovering
+                },
+                makeMenu: makeMenu
+            )
+        }
+        .onAppear { model.thumbnailRequest(file) }
+        .onDisappear { model.thumbnailRelease(file) }
+    }
+
+    private var isSelected: Bool {
+        let ids = model.catalog.selectionIDs
+        if ids.isEmpty { return model.catalog.selectionID == file.url }
+        return ids.contains(file.url)
+    }
+
+    private func formatBadge(_ format: ImageFormat) -> some View {
+        HStack(spacing: theme.spacingXS) {
+            Circle()
+                .fill(theme.badgeColor(for: format))
+                .frame(width: theme.badgeDotSize, height: theme.badgeDotSize)
+            Text(format.badge)
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, theme.spacingSM)
+        .frame(height: theme.badgeHeight)
+        .background(.thinMaterial, in: Capsule())
+        .padding(theme.spacingXS)
+    }
+}
+
+/// 只有这一个视图读取缩略图代次，一张图解码完不会带动其它格子。
+private struct GridThumbnail: View {
+    @Bindable var model: BrowserModel
+    let file: ImageFile
+
+    var body: some View {
+        let _ = model.renderGeneration
+        if file.iCloudState == .notDownloaded {
+            label(model.isCloudDownloading(file.url) ? "下载中…" : "未下载")
+        } else if let image = model.cachedThumbnail(file) {
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .scaledToFit()
+        } else if model.failed(file.url) {
+            label("无法打开")
+                .onAppear { model.noteUnavailable(file.url) }
+        } else {
+            label(" ")
+        }
+    }
+
+    private func label(_ text: String) -> some View {
+        ZStack {
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 滚动过程中格子会从指针下穿过。这段时间忽略进入事件，避免每个格子都做悬停动画。
+private enum GridScrollHoverGate {
+    private static var suppressUntil: CFTimeInterval = 0
+    private static var monitor: Any?
+
+    static var isScrolling: Bool {
+        CACurrentMediaTime() < suppressUntil
+    }
+
+    static func install() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            if event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 {
+                suppressUntil = CACurrentMediaTime() + 0.2
+            }
+            return event
+        }
+    }
+}
+
 private struct ClickCountCatcher: NSViewRepresentable {
     var onClick: (Int, NSEvent.ModifierFlags) -> Void
     var onHover: (Bool) -> Void = { _ in }
     var makeMenu: (() -> NSMenu)? = nil
 
     func makeNSView(context: Context) -> ClickCountView {
+        GridScrollHoverGate.install()
         let view = ClickCountView()
         view.onClick = onClick
         view.onHover = onHover
@@ -1692,9 +1725,14 @@ private final class ClickCountView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
+        // 滚动时系统会反复调用。区域没变就保留，避免每个格子每帧拆掉再建。
+        if let hoverTracking, hoverTracking.rect.equalTo(bounds) {
+            return
+        }
         if let hoverTracking {
             removeTrackingArea(hoverTracking)
         }
+        guard bounds.width > 0, bounds.height > 0 else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
@@ -1706,6 +1744,7 @@ private final class ClickCountView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard !GridScrollHoverGate.isScrolling else { return }
         onHover?(true)
     }
 
