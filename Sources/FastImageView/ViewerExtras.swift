@@ -47,4 +47,85 @@ enum SearchFieldFinder {
         }
         return nil
     }
+
+    /// 把工具栏搜索框收成给定宽度。系统会在聚焦时用 preferred，空间够时再拉到上限约束。
+    static func applyWidth(preferred: CGFloat, maximum: CGFloat, in window: NSWindow) {
+        guard let item = window.toolbar?.items.compactMap({ $0 as? NSSearchToolbarItem }).first else { return }
+        if item.preferredWidthForSearchField != preferred {
+            item.preferredWidthForSearchField = preferred
+        }
+        guard let itemView = item.searchField.superview else { return }
+        var changed = false
+        for constraint in itemView.constraints where constraint.firstAttribute == .width
+            && constraint.relation == .lessThanOrEqual
+            && constraint.constant > maximum {
+            constraint.constant = maximum
+            changed = true
+        }
+        if changed {
+            window.layoutIfNeeded()
+        }
+    }
+}
+
+/// 网格出现后把搜索框收短，并在窗口尺寸变化时重新套上，避免系统把宽度设回去。
+struct SearchFieldWidthSetter: NSViewRepresentable {
+    var preferredWidth: CGFloat
+    var maximumWidth: CGFloat
+
+    func makeNSView(context: Context) -> NSView {
+        let view = SearchFieldWidthAnchor()
+        view.preferredWidth = preferredWidth
+        view.maximumWidth = maximumWidth
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard let view = nsView as? SearchFieldWidthAnchor else { return }
+        view.preferredWidth = preferredWidth
+        view.maximumWidth = maximumWidth
+        view.scheduleApply()
+    }
+}
+
+private final class SearchFieldWidthAnchor: NSView {
+    var preferredWidth: CGFloat = 0
+    var maximumWidth: CGFloat = 0
+    private var resizeObserver: NSObjectProtocol?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let resizeObserver {
+            NotificationCenter.default.removeObserver(resizeObserver)
+            self.resizeObserver = nil
+        }
+        guard let window else { return }
+        resizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleApply()
+        }
+        scheduleApply()
+    }
+
+    func scheduleApply() {
+        DispatchQueue.main.async { [weak self] in
+            self?.apply()
+        }
+    }
+
+    private func apply() {
+        guard let window else { return }
+        SearchFieldFinder.applyWidth(preferred: preferredWidth, maximum: maximumWidth, in: window)
+    }
+
+    deinit {
+        if let resizeObserver {
+            NotificationCenter.default.removeObserver(resizeObserver)
+        }
+    }
 }

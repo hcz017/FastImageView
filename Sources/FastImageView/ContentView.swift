@@ -35,7 +35,13 @@ struct ContentView: View {
                 }
             case .grid:
                 grid
-                    .searchable(text: keyword, placement: .toolbar, prompt: "搜索文件名")
+                    .searchable(text: keyword, placement: .toolbar, prompt: "搜索")
+                    .background {
+                        SearchFieldWidthSetter(
+                            preferredWidth: theme.searchFieldWidth,
+                            maximumWidth: theme.searchFieldMaxWidth
+                        )
+                    }
             case .viewer:
                 if let file = model.catalog.selectedFile {
                     viewer(file)
@@ -1210,15 +1216,25 @@ struct ContentView: View {
 
     private func focusSearchField() {
         guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        applySearchFieldWidth(in: window)
         if let field = SearchFieldFinder.find(in: window) {
             window.makeFirstResponder(field)
             return
         }
         DispatchQueue.main.async {
-            guard let window = NSApp.keyWindow ?? NSApp.mainWindow,
-                  let field = SearchFieldFinder.find(in: window) else { return }
+            guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+            self.applySearchFieldWidth(in: window)
+            guard let field = SearchFieldFinder.find(in: window) else { return }
             window.makeFirstResponder(field)
         }
+    }
+
+    private func applySearchFieldWidth(in window: NSWindow) {
+        SearchFieldFinder.applyWidth(
+            preferred: theme.searchFieldWidth,
+            maximum: theme.searchFieldMaxWidth,
+            in: window
+        )
     }
 
     private func copyImages(_ urls: [URL]) {

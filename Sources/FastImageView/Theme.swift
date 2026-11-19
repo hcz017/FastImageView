@@ -22,6 +22,12 @@ struct AppTheme {
     let tileAspectRatio: CGFloat = 4.0 / 3.0
     let gridSpacing: CGFloat = 12
 
+    // MARK: 搜索框
+    /// 聚焦后的宽度。系统默认 240，取 2/3。
+    let searchFieldWidth: CGFloat = 240 * 2 / 3
+    /// 窗口较宽时搜索框会继续拉长，系统上限 325，同样取 2/3。
+    let searchFieldMaxWidth: CGFloat = 325 * 2 / 3
+
     // MARK: 大图
     /// 图片信息浮层按内容收窄，超长字段在此宽度内换行。
     let captureInfoMaxWidth: CGFloat = 250
