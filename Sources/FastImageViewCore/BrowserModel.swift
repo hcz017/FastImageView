@@ -88,6 +88,10 @@ public final class BrowserModel {
     private var undoStack: [UndoEntry] = []
     private var fileIdentity: [String: String] = [:]
     private var folderRefreshTask: Task<Void, Never>?
+    private var captureDateTask: Task<Void, Never>?
+    private var captureDateGeneration = 0
+    private var captureDateAttempted = Set<URL>()
+    private let captureDateLoader: any CaptureDateLoading
     private var viewerSourceURL: URL?
     private let folderWatch: any FolderWatching
     private let scanner: any FolderScanning
@@ -112,7 +116,8 @@ public final class BrowserModel {
         recentDefaults: UserDefaults? = nil,
         folderWatch: any FolderWatching = IdleFolderWatch(),
         ratingStore: any RatingStoring = InMemoryRatingStore(),
-        cloudDownloader: any CloudDownloading = UbiquitousDownloader()
+        cloudDownloader: any CloudDownloading = UbiquitousDownloader(),
+        captureDateLoader: any CaptureDateLoading = ImageIOCaptureDateLoader()
     ) {
         self.scanner = scanner
         self.deletion = deletion
@@ -123,7 +128,12 @@ public final class BrowserModel {
         self.folderWatch = folderWatch
         self.ratingStore = ratingStore
         self.cloudDownloader = cloudDownloader
+        self.captureDateLoader = captureDateLoader
         self.ratings = ratingStore.load()
+        let savedSort = ImageSort(defaults: recentDefaults)
+        if savedSort != .filename {
+            catalog.setSort(savedSort)
+        }
         self.renderGeneration = previews.generation
         previews.onGenerationChange = { [weak self] in
             guard let self else { return }
@@ -437,7 +447,44 @@ public final class BrowserModel {
         generation += 1
         isScanning = true
         resetCloudDownloads()
+        resetCaptureDates()
         return generation
+    }
+
+    public func setSort(_ sort: ImageSort) {
+        guard catalog.sort != sort else { return }
+        catalog.setSort(sort)
+        if let recentDefaults {
+            sort.save(to: recentDefaults)
+        }
+        scheduleCaptureDateLoad()
+    }
+
+    private func resetCaptureDates() {
+        captureDateTask?.cancel()
+        captureDateTask = nil
+        captureDateGeneration += 1
+        captureDateAttempted = []
+        catalog.clearCaptureDates()
+    }
+
+    /// 按拍摄时间排序时，在后台读取还没读过的文件。没有拍摄时间的保持缺失，排序时排到末尾。
+    private func scheduleCaptureDateLoad() {
+        guard catalog.sort == .captureTime else { return }
+        let pending = catalog.files.filter { file in
+            file.iCloudState != .notDownloaded && !captureDateAttempted.contains(file.url)
+        }.map(\.url)
+        guard !pending.isEmpty else { return }
+        captureDateAttempted.formUnion(pending)
+        let token = captureDateGeneration
+        let loader = captureDateLoader
+        captureDateTask = Task.detached(priority: .userInitiated) {
+            let dates = loader.captureDates(for: pending)
+            await MainActor.run { [weak self] in
+                guard let self, token == self.captureDateGeneration else { return }
+                self.catalog.mergeCaptureDates(dates)
+            }
+        }
     }
 
     public func open(folder: URL, selecting file: URL? = nil, selectingMany: [URL] = [], screenLongEdge: Int? = nil) {
@@ -583,6 +630,7 @@ public final class BrowserModel {
             pendingSelectionURLs = []
             fileIdentity = FileIdentity.byPath(files)
             watchCurrentFolder()
+            scheduleCaptureDateLoad()
         }
     }
 
@@ -596,6 +644,7 @@ public final class BrowserModel {
         case .success(let files):
             catalog.refresh(with: files)
             fileIdentity = FileIdentity.byPath(files)
+            scheduleCaptureDateLoad()
             if mode == .viewer {
                 if catalog.selectedFile == nil {
                     mode = .grid
@@ -618,6 +667,7 @@ public final class BrowserModel {
         catalog.refresh(with: files, renamedSelection: renamed)
         syncCatalogRatings()
         fileIdentity = identityByPath
+        scheduleCaptureDateLoad()
         listingRevision += 1
         for url in oldURLs.subtracting(files.map(\.url)) {
             previews.cancel(url: url)
@@ -960,6 +1010,7 @@ public final class BrowserModel {
                     var next = catalog
                     next.restore(restored)
                     catalog = next
+                    scheduleCaptureDateLoad()
                 }
                 statusMessage = error.localizedDescription
                 return
@@ -969,6 +1020,7 @@ public final class BrowserModel {
         var next = catalog
         next.restore(restored)
         catalog = next
+        scheduleCaptureDateLoad()
         if mode == .compare {
             refreshCompare()
         } else if mode == .viewer {
@@ -1106,6 +1158,7 @@ public final class BrowserModel {
             }
         }
         guard let updatedFile else { return }
+        scheduleCaptureDateLoad()
         previews.requestThumbnail(file: updatedFile)
         if mode == .viewer, catalog.selectedFile?.url == url {
             refreshViewer()

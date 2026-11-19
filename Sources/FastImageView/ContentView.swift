@@ -17,6 +17,7 @@ struct ContentView: View {
     @State private var pendingSearchFocus = false
     @State private var formatMenuPresented = false
     @State private var ratingMenuPresented = false
+    @State private var sortMenuPresented = false
     @State private var captureSummary = ""
     @State private var showCaptureInfo = false
     @StateObject private var ratingFeedback = RatingFeedbackModel()
@@ -149,6 +150,7 @@ struct ContentView: View {
             if mode != .grid {
                 formatMenuPresented = false
                 ratingMenuPresented = false
+                sortMenuPresented = false
                 NSApp.keyWindow?.makeFirstResponder(nil)
             }
         }
@@ -223,6 +225,7 @@ struct ContentView: View {
         if model.mode == .grid {
             formatMenu
             ratingMenu
+            sortMenu
             compareButton
             if model.isScanning {
                 ProgressView()
@@ -540,6 +543,55 @@ struct ContentView: View {
         }
         .padding(theme.spacingXS)
         .frame(minWidth: theme.formatMenuWidth, alignment: .leading)
+    }
+
+    private var sortMenu: some View {
+        Button {
+            sortMenuPresented = true
+        } label: {
+            HStack(spacing: theme.spacingXS) {
+                Image(systemName: "arrow.up.arrow.down")
+                Text("排序")
+            }
+        }
+        .fixedSize()
+        .help("按文件名或拍摄时间排序")
+        .popover(isPresented: $sortMenuPresented) {
+            sortMenuContent
+        }
+        .accessibilityLabel("排序")
+        .accessibilityValue(sortMenuTitle)
+    }
+
+    private var sortMenuContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            FilterMenuRow(
+                title: "文件名",
+                checked: model.catalog.sort == .filename,
+                enabled: true,
+                action: { chooseSort(.filename) }
+            )
+            FilterMenuRow(
+                title: "拍摄时间",
+                checked: model.catalog.sort == .captureTime,
+                enabled: true,
+                action: { chooseSort(.captureTime) }
+            )
+        }
+        .padding(theme.spacingXS)
+        .frame(minWidth: theme.formatMenuWidth, alignment: .leading)
+    }
+
+    private var sortMenuTitle: String {
+        switch model.catalog.sort {
+        case .filename: "文件名"
+        case .captureTime: "拍摄时间"
+        }
+    }
+
+    private func chooseSort(_ sort: ImageSort) {
+        model.setSort(sort)
+        sortMenuPresented = false
     }
 
     private var formatMenuTitle: String {

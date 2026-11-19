@@ -55,6 +55,35 @@ public struct CaptureInfo: Equatable, Sendable {
 }
 
 public enum CaptureInfoFormatter {
+    /// EXIF 的 `yyyy:MM:dd HH:mm:ss`。非法日期返回 nil，避免 2 月 31 日被进位后排错。
+    public static func captureDate(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 19 else { return nil }
+        let parts = trimmed.prefix(19).split { $0 == ":" || $0 == " " }
+        guard parts.count == 6,
+              let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+              let hour = Int(parts[3]), let minute = Int(parts[4]), let second = Int(parts[5]) else {
+            return nil
+        }
+        let calendar = Calendar(identifier: .gregorian)
+        let components = DateComponents(
+            calendar: calendar,
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second
+        )
+        guard let date = calendar.date(from: components) else { return nil }
+        let check = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        guard check.year == year, check.month == month, check.day == day,
+              check.hour == hour, check.minute == minute, check.second == second else {
+            return nil
+        }
+        return date
+    }
+
     public static func date(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -126,7 +155,41 @@ public enum CaptureInfoFormatter {
     }
 }
 
+public protocol CaptureDateLoading: Sendable {
+    func captureDates(for urls: [URL]) -> [URL: Date]
+}
+
+public struct ImageIOCaptureDateLoader: CaptureDateLoading {
+    public init() {}
+
+    public func captureDates(for urls: [URL]) -> [URL: Date] {
+        var dates: [URL: Date] = [:]
+        dates.reserveCapacity(urls.count)
+        for url in urls {
+            if Task.isCancelled { break }
+            if let date = CaptureInfoReader.captureDate(url: url) {
+                dates[url] = date
+            }
+        }
+        return dates
+    }
+}
+
 public enum CaptureInfoReader {
+    public static func captureDate(url: URL) -> Date? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        return captureDate(in: props)
+    }
+
+    public static func captureDate(in props: [CFString: Any]) -> Date? {
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        guard let raw = exif?[kCGImagePropertyExifDateTimeOriginal] as? String else { return nil }
+        return CaptureInfoFormatter.captureDate(raw)
+    }
+
     public static func load(url: URL) -> CaptureInfo {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {

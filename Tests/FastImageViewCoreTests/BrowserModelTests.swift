@@ -685,4 +685,112 @@ final class BrowserModelTests: XCTestCase {
         model.setRating(3)
         XCTAssertNil(model.rating(for: files[0]))
     }
+
+    func testCaptureTimeSortUsesLoadedDates() async throws {
+        let a = file("a.jpg")
+        let b = file("b.jpg")
+        let loader = FixedCaptureDates(dates: [
+            a.url: Date(timeIntervalSince1970: 20),
+            b.url: Date(timeIntervalSince1970: 10)
+        ])
+        let model = BrowserModel(
+            scanner: ScriptedScanner(),
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            captureDateLoader: loader
+        )
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success([a, b]))
+        model.setSort(.captureTime)
+        let deadline = Date().addingTimeInterval(3)
+        while model.catalog.files.map(\.filename) != ["b.jpg", "a.jpg"] {
+            if Date() >= deadline {
+                XCTFail("排序没有按拍摄时间更新")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(model.catalog.selectionID, a.url)
+    }
+
+    func testCaptureTimeSortSkipsFilesStillInICloud() async throws {
+        let local = file("a.jpg")
+        let cloud = ImageFile(
+            url: URL(fileURLWithPath: "/pics/b.jpg"),
+            filename: "b.jpg",
+            format: .jpeg,
+            modificationDate: .distantPast,
+            iCloudState: .notDownloaded
+        )
+        let loader = FlagCaptureDates()
+        let model = BrowserModel(
+            scanner: ScriptedScanner(),
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            captureDateLoader: loader
+        )
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success([local, cloud]))
+        model.setSort(.captureTime)
+        let deadline = Date().addingTimeInterval(3)
+        while !loader.saw(local.url) {
+            if Date() >= deadline {
+                XCTFail("没有读取本地图片的拍摄时间")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertFalse(loader.saw(cloud.url))
+    }
+
+    func testSortPreferenceIsRemembered() {
+        let suite = "FastImageView.sort.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let scanner = ScriptedScanner()
+        let model = BrowserModel(
+            scanner: scanner,
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            recentDefaults: defaults,
+            captureDateLoader: FixedCaptureDates(dates: [:])
+        )
+        model.setSort(.captureTime)
+        let restored = BrowserModel(
+            scanner: scanner,
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            recentDefaults: defaults,
+            captureDateLoader: FixedCaptureDates(dates: [:])
+        )
+        XCTAssertEqual(restored.catalog.sort, .captureTime)
+    }
+}
+
+private struct FixedCaptureDates: CaptureDateLoading {
+    var dates: [URL: Date]
+
+    func captureDates(for urls: [URL]) -> [URL: Date] {
+        dates.filter { urls.contains($0.key) }
+    }
+}
+
+private final class FlagCaptureDates: CaptureDateLoading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var requested = Set<URL>()
+
+    func captureDates(for urls: [URL]) -> [URL: Date] {
+        lock.lock()
+        requested.formUnion(urls)
+        lock.unlock()
+        return [:]
+    }
+
+    func saw(_ url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return requested.contains(url)
+    }
 }

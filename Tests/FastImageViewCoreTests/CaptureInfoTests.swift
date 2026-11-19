@@ -65,6 +65,25 @@ final class CaptureInfoTests: XCTestCase {
         )
     }
 
+    func testCaptureDateParsesExifTimestampAndRejectsInvalidDays() throws {
+        let date = CaptureInfoReader.captureDate(in: [
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifDateTimeOriginal: "2026:10:18 15:04:02"
+            ]
+        ])
+        let calendar = Calendar(identifier: .gregorian)
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: try XCTUnwrap(date))
+        XCTAssertEqual(parts.year, 2026)
+        XCTAssertEqual(parts.month, 10)
+        XCTAssertEqual(parts.day, 18)
+        XCTAssertEqual(parts.hour, 15)
+        XCTAssertEqual(parts.minute, 4)
+        XCTAssertEqual(parts.second, 2)
+        XCTAssertNil(CaptureInfoFormatter.captureDate("2026:02:31 00:00:00"))
+        XCTAssertNil(CaptureInfoFormatter.captureDate("not-a-date"))
+        XCTAssertNil(CaptureInfoReader.captureDate(in: [:]))
+    }
+
     func testDimensionsAloneAreStillShown() {
         let info = CaptureInfoReader.parse([
             kCGImagePropertyPixelWidth: 800,

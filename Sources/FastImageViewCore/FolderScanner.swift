@@ -22,8 +22,7 @@ public struct FolderScanner: Sendable {
                 files.append(file)
             }
         }
-        files.sort { $0.filename.localizedStandardCompare($1.filename) == .orderedAscending }
-        return files
+        return ImageOrdering.sorted(files, by: .filename)
     }
 
     /// 只读取一个文件的元数据，用于从访达打开单图时先显示，不必等目录扫描完成。

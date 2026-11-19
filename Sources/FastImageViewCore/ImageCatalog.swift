@@ -17,6 +17,9 @@ public struct ImageCatalog: Equatable, Sendable {
     public var selectionID: URL?
     public var selectionIDs: Set<URL>
     public var selectionAnchor: URL?
+    public private(set) var sort: ImageSort
+    /// 已读到的拍摄时间。没有条目表示还没读到，或这张图没有拍摄时间。
+    public var captureDates: [URL: Date]
 
     public init() {
         files = []
@@ -28,6 +31,29 @@ public struct ImageCatalog: Equatable, Sendable {
         selectionID = nil
         selectionIDs = []
         selectionAnchor = nil
+        sort = .filename
+        captureDates = [:]
+    }
+
+    public mutating func setSort(_ sort: ImageSort) {
+        guard self.sort != sort else { return }
+        self.sort = sort
+        reorder()
+    }
+
+    public mutating func mergeCaptureDates(_ dates: [URL: Date]) {
+        var changed = false
+        for (url, date) in dates where captureDates[url] != date {
+            captureDates[url] = date
+            changed = true
+        }
+        if changed, sort == .captureTime {
+            reorder()
+        }
+    }
+
+    public mutating func clearCaptureDates() {
+        captureDates = [:]
     }
 
     public var filtered: [ImageFile] {
@@ -89,6 +115,7 @@ public struct ImageCatalog: Equatable, Sendable {
         let previousItems = filtered
         let previousIndex = previousID.flatMap { id in previousItems.firstIndex { $0.url == id } }
         self.files = files
+        reorder()
         let surviving = Set(files.map(\.url))
         if let previousID, surviving.contains(previousID) {
             selectionID = previousID
@@ -128,11 +155,12 @@ public struct ImageCatalog: Equatable, Sendable {
 
     public mutating func replaceFiles(_ files: [ImageFile]) {
         self.files = files
+        reorder()
         keyword = ""
         selectedFormats = []
         selectedRatings = []
         includesUnrated = false
-        selectionID = files.first?.url
+        selectionID = self.files.first?.url
         selectionIDs = selectionID.map { [$0] } ?? []
         selectionAnchor = selectionID
     }
@@ -251,7 +279,7 @@ public struct ImageCatalog: Equatable, Sendable {
         guard !incoming.isEmpty else { return }
         let previous = selectionID
         files.append(contentsOf: incoming)
-        files.sort { $0.filename.localizedStandardCompare($1.filename) == .orderedAscending }
+        reorder()
         let visible = incoming.filter { file in filtered.contains(where: { $0.url == file.url }) }
         if !visible.isEmpty {
             selectionIDs = Set(visible.map(\.url))
@@ -264,5 +292,9 @@ public struct ImageCatalog: Equatable, Sendable {
             selectionIDs = selectionID.map { [$0] } ?? []
             selectionAnchor = selectionID
         }
+    }
+
+    private mutating func reorder() {
+        files = ImageOrdering.sorted(files, by: sort, captureDates: captureDates)
     }
 }

@@ -179,4 +179,38 @@ final class ImageCatalogTests: XCTestCase {
         XCTAssertTrue(catalog.selectedRatings.isEmpty)
         XCTAssertFalse(catalog.includesUnrated)
     }
+
+    func testCaptureTimeSortPutsUndatedFilesLastAndKeepsSelection() {
+        var catalog = ImageCatalog()
+        let early = file("b.jpg", format: .jpeg)
+        let late = file("a.jpg", format: .jpeg)
+        let undated = file("c.jpg", format: .jpeg)
+        catalog.files = [late, undated, early]
+        catalog.selectionID = late.url
+        catalog.captureDates = [
+            early.url: Date(timeIntervalSince1970: 10),
+            late.url: Date(timeIntervalSince1970: 20)
+        ]
+        catalog.setSort(.captureTime)
+        XCTAssertEqual(catalog.files.map(\.filename), ["b.jpg", "a.jpg", "c.jpg"])
+        XCTAssertEqual(catalog.selectionID, late.url)
+
+        catalog.setSort(.filename)
+        XCTAssertEqual(catalog.files.map(\.filename), ["a.jpg", "b.jpg", "c.jpg"])
+        XCTAssertEqual(catalog.selectionID, late.url)
+    }
+
+    func testCaptureTimeTieBreaksWithNaturalFilenameOrder() {
+        var catalog = ImageCatalog()
+        let ten = file("IMG_10.jpg", format: .jpeg)
+        let two = file("IMG_2.jpg", format: .jpeg)
+        catalog.captureDates = [
+            ten.url: Date(timeIntervalSince1970: 5),
+            two.url: Date(timeIntervalSince1970: 5)
+        ]
+        catalog.setSort(.captureTime)
+        catalog.replaceFiles([ten, two])
+        XCTAssertEqual(catalog.files.map(\.filename), ["IMG_2.jpg", "IMG_10.jpg"])
+        XCTAssertEqual(catalog.selectionID, two.url)
+    }
 }
