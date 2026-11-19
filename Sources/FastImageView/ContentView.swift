@@ -458,8 +458,7 @@ struct ContentView: View {
         } label: {
             HStack(spacing: theme.spacingXS) {
                 Image(systemName: "line.3.horizontal.decrease.circle")
-                Text(formatMenuTitle)
-                    .frame(minWidth: theme.formatMenuTitleMinWidth, alignment: .leading)
+                Text("格式")
             }
         }
         .fixedSize()
@@ -469,7 +468,7 @@ struct ContentView: View {
             formatMenuContent
         }
         .accessibilityLabel("按格式筛选")
-        .accessibilityValue(formatMenuTitle)
+        .accessibilityValue(model.catalog.selectedFormats.isEmpty ? "未启用筛选" : "已启用筛选")
     }
 
     private var formatMenuContent: some View {
@@ -592,13 +591,6 @@ struct ContentView: View {
     private func chooseSort(_ sort: ImageSort) {
         model.setSort(sort)
         sortMenuPresented = false
-    }
-
-    private var formatMenuTitle: String {
-        let selected = model.catalog.selectedFormats
-        if selected.isEmpty { return "格式" }
-        if selected.count == 1, let format = selected.first { return "格式 · \(format.badge)" }
-        return "格式 · \(selected.count)"
     }
 
     private var trashHelp: String {
