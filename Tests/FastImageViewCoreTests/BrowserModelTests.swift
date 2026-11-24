@@ -48,8 +48,8 @@ private final class ModelTrash: TrashStorage {
 
 @MainActor
 final class BrowserModelTests: XCTestCase {
-    private func file(_ name: String, format: ImageFormat = .jpeg) -> ImageFile {
-        ImageFile(url: URL(fileURLWithPath: "/pics/\(name)"), filename: name, format: format, modificationDate: .distantPast, iCloudState: .notCloud)
+    private func file(_ name: String, format: ImageFormat = .jpeg, modified: Date = .distantPast) -> ImageFile {
+        ImageFile(url: URL(fileURLWithPath: "/pics/\(name)"), filename: name, format: format, modificationDate: modified, iCloudState: .notCloud)
     }
 
     private func model(files: [ImageFile]) -> (BrowserModel, RecordingPipeline, ModelTrash) {
@@ -686,6 +686,126 @@ final class BrowserModelTests: XCTestCase {
         XCTAssertNil(model.rating(for: files[0]))
     }
 
+    func testFolderOpenPrefetchesCaptureDatesWhileSortedByFilename() async throws {
+        let local = file("a.jpg")
+        let loader = FlagCaptureDates()
+        let model = BrowserModel(
+            scanner: ScriptedScanner(),
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            captureDateLoader: loader
+        )
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success([local]))
+
+        XCTAssertEqual(model.catalog.sort, .filename)
+        let deadline = Date().addingTimeInterval(3)
+        while !loader.saw(local.url) {
+            if Date() >= deadline {
+                XCTFail("按文件名浏览时没有预读拍摄时间")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    func testCachedCaptureDatesSortWithoutReadingFiles() {
+        let older = file("a.jpg", modified: Date(timeIntervalSince1970: 10))
+        let newer = file("b.jpg", modified: Date(timeIntervalSince1970: 20))
+        let store = MemoryCaptureDateStore()
+        store.remember([
+            CaptureDateFact(path: older.url.path, modified: older.modificationDate, capturedAt: Date(timeIntervalSince1970: 200)),
+            CaptureDateFact(path: newer.url.path, modified: newer.modificationDate, capturedAt: Date(timeIntervalSince1970: 100))
+        ])
+        let loader = FlagCaptureDates()
+        let model = BrowserModel(
+            scanner: ScriptedScanner(),
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            captureDateLoader: loader,
+            captureDateStore: store
+        )
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success([older, newer]))
+        model.setSort(.captureTime)
+
+        XCTAssertEqual(model.catalog.files.map(\.filename), ["b.jpg", "a.jpg"])
+        XCTAssertFalse(loader.saw(older.url))
+        XCTAssertFalse(loader.saw(newer.url))
+    }
+
+    func testMissingCaptureDateIsRemembered() async throws {
+        let image = file("a.jpg")
+        let store = MemoryCaptureDateStore()
+        let loader = FlagCaptureDates()
+        let model = BrowserModel(
+            scanner: ScriptedScanner(),
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            captureDateLoader: loader,
+            captureDateStore: store
+        )
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success([image]))
+
+        let deadline = Date().addingTimeInterval(3)
+        while store.knowledge(path: image.url.path, modified: image.modificationDate) != .known(nil) {
+            if Date() >= deadline {
+                XCTFail("没有拍摄时间的文件没有记入缓存")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let loader2 = FlagCaptureDates()
+        let model2 = BrowserModel(
+            scanner: ScriptedScanner(),
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            captureDateLoader: loader2,
+            captureDateStore: store
+        )
+        let generation2 = model2.beginOpen()
+        model2.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model2.acceptScan(generation: generation2, outcome: .success([image]))
+        XCTAssertFalse(loader2.saw(image.url))
+    }
+
+    func testChangedModificationDateReadsCaptureDateAgain() async throws {
+        let updated = file("a.jpg", modified: Date(timeIntervalSince1970: 11))
+        let store = MemoryCaptureDateStore()
+        store.remember([
+            CaptureDateFact(
+                path: updated.url.path,
+                modified: Date(timeIntervalSince1970: 10),
+                capturedAt: Date(timeIntervalSince1970: 1)
+            )
+        ])
+        let loader = FlagCaptureDates()
+        let model = BrowserModel(
+            scanner: ScriptedScanner(),
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            captureDateLoader: loader,
+            captureDateStore: store
+        )
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success([updated]))
+
+        let deadline = Date().addingTimeInterval(3)
+        while !loader.saw(updated.url) {
+            if Date() >= deadline {
+                XCTFail("修改时间变了却没有重新读取拍摄时间")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
     func testCaptureTimeSortUsesLoadedDates() async throws {
         let a = file("a.jpg")
         let b = file("b.jpg")
@@ -766,14 +886,26 @@ final class BrowserModelTests: XCTestCase {
             captureDateLoader: FixedCaptureDates(dates: [:])
         )
         XCTAssertEqual(restored.catalog.sort, .captureTime)
+        XCTAssertEqual(restored.catalog.sortDirection, .ascending)
+
+        model.setSortDirection(.descending)
+        let reversed = BrowserModel(
+            scanner: scanner,
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline(),
+            recentDefaults: defaults,
+            captureDateLoader: FixedCaptureDates(dates: [:])
+        )
+        XCTAssertEqual(reversed.catalog.sort, .captureTime)
+        XCTAssertEqual(reversed.catalog.sortDirection, .descending)
     }
 }
 
 private struct FixedCaptureDates: CaptureDateLoading {
     var dates: [URL: Date]
 
-    func captureDates(for urls: [URL]) -> [URL: Date] {
-        dates.filter { urls.contains($0.key) }
+    func captureDates(for urls: [URL]) -> [CaptureDateRead] {
+        urls.map { CaptureDateRead(url: $0, capturedAt: dates[$0]) }
     }
 }
 
@@ -781,11 +913,11 @@ private final class FlagCaptureDates: CaptureDateLoading, @unchecked Sendable {
     private let lock = NSLock()
     private var requested = Set<URL>()
 
-    func captureDates(for urls: [URL]) -> [URL: Date] {
+    func captureDates(for urls: [URL]) -> [CaptureDateRead] {
         lock.lock()
         requested.formUnion(urls)
         lock.unlock()
-        return [:]
+        return urls.map { CaptureDateRead(url: $0, capturedAt: nil) }
     }
 
     func saw(_ url: URL) -> Bool {

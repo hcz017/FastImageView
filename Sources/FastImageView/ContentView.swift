@@ -554,7 +554,7 @@ struct ContentView: View {
             }
         }
         .fixedSize()
-        .help("按文件名或拍摄时间排序")
+        .help("按文件名或拍摄时间排序，可升序或降序")
         .popover(isPresented: $sortMenuPresented) {
             sortMenuContent
         }
@@ -576,20 +576,42 @@ struct ContentView: View {
                 enabled: true,
                 action: { chooseSort(.captureTime) }
             )
+            Divider()
+                .padding(.vertical, theme.spacingXS)
+            FilterMenuRow(
+                title: "升序",
+                checked: model.catalog.sortDirection == .ascending,
+                enabled: true,
+                action: { chooseSortDirection(.ascending) }
+            )
+            FilterMenuRow(
+                title: "降序",
+                checked: model.catalog.sortDirection == .descending,
+                enabled: true,
+                action: { chooseSortDirection(.descending) }
+            )
         }
         .padding(theme.spacingXS)
         .frame(minWidth: theme.formatMenuWidth, alignment: .leading)
     }
 
     private var sortMenuTitle: String {
+        let basis: String
         switch model.catalog.sort {
-        case .filename: "文件名"
-        case .captureTime: "拍摄时间"
+        case .filename: basis = "文件名"
+        case .captureTime: basis = "拍摄时间"
         }
+        let direction = model.catalog.sortDirection == .ascending ? "升序" : "降序"
+        return "\(basis)，\(direction)"
     }
 
     private func chooseSort(_ sort: ImageSort) {
         model.setSort(sort)
+        sortMenuPresented = false
+    }
+
+    private func chooseSortDirection(_ direction: ImageSortDirection) {
+        model.setSortDirection(direction)
         sortMenuPresented = false
     }
 

@@ -65,6 +65,10 @@ final class CaptureInfoTests: XCTestCase {
         )
     }
 
+    func testMetadataReadDoesNotCacheDecodedImage() {
+        XCTAssertEqual(ImageIOMetadataOptions.dictionary[kCGImageSourceShouldCache] as? Bool, false)
+    }
+
     func testCaptureDateParsesExifTimestampAndRejectsInvalidDays() throws {
         let date = CaptureInfoReader.captureDate(in: [
             kCGImagePropertyExifDictionary: [

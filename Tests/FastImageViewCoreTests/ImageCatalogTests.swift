@@ -200,6 +200,26 @@ final class ImageCatalogTests: XCTestCase {
         XCTAssertEqual(catalog.selectionID, late.url)
     }
 
+    func testDescendingReversesFilenameAndCaptureTimeButKeepsUndatedLast() {
+        var catalog = ImageCatalog()
+        let early = file("b.jpg", format: .jpeg)
+        let late = file("a.jpg", format: .jpeg)
+        let undated = file("c.jpg", format: .jpeg)
+        catalog.files = [late, undated, early]
+        catalog.captureDates = [
+            early.url: Date(timeIntervalSince1970: 10),
+            late.url: Date(timeIntervalSince1970: 20)
+        ]
+        catalog.setSort(.captureTime)
+        catalog.setSortDirection(.descending)
+        XCTAssertEqual(catalog.files.map(\.filename), ["a.jpg", "b.jpg", "c.jpg"])
+
+        catalog.setSort(.filename)
+        XCTAssertEqual(catalog.files.map(\.filename), ["c.jpg", "b.jpg", "a.jpg"])
+        catalog.setSortDirection(.ascending)
+        XCTAssertEqual(catalog.files.map(\.filename), ["a.jpg", "b.jpg", "c.jpg"])
+    }
+
     func testCaptureTimeTieBreaksWithNaturalFilenameOrder() {
         var catalog = ImageCatalog()
         let ten = file("IMG_10.jpg", format: .jpeg)

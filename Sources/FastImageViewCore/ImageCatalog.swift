@@ -18,6 +18,7 @@ public struct ImageCatalog: Equatable, Sendable {
     public var selectionIDs: Set<URL>
     public var selectionAnchor: URL?
     public private(set) var sort: ImageSort
+    public private(set) var sortDirection: ImageSortDirection
     /// 已读到的拍摄时间。没有条目表示还没读到，或这张图没有拍摄时间。
     public var captureDates: [URL: Date]
 
@@ -32,12 +33,19 @@ public struct ImageCatalog: Equatable, Sendable {
         selectionIDs = []
         selectionAnchor = nil
         sort = .filename
+        sortDirection = .ascending
         captureDates = [:]
     }
 
     public mutating func setSort(_ sort: ImageSort) {
         guard self.sort != sort else { return }
         self.sort = sort
+        reorder()
+    }
+
+    public mutating func setSortDirection(_ direction: ImageSortDirection) {
+        guard sortDirection != direction else { return }
+        sortDirection = direction
         reorder()
     }
 
@@ -295,6 +303,6 @@ public struct ImageCatalog: Equatable, Sendable {
     }
 
     private mutating func reorder() {
-        files = ImageOrdering.sorted(files, by: sort, captureDates: captureDates)
+        files = ImageOrdering.sorted(files, by: sort, direction: sortDirection, captureDates: captureDates)
     }
 }

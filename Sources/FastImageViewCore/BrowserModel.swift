@@ -90,8 +90,10 @@ public final class BrowserModel {
     private var folderRefreshTask: Task<Void, Never>?
     private var captureDateTask: Task<Void, Never>?
     private var captureDateGeneration = 0
-    private var captureDateAttempted = Set<URL>()
+    /// 路径和修改时间都对上才算读过。文件被替换后会重新读。
+    private var captureDateAttempted = Set<String>()
     private let captureDateLoader: any CaptureDateLoading
+    private let captureDateStore: any CaptureDateStoring
     private var viewerSourceURL: URL?
     private let folderWatch: any FolderWatching
     private let scanner: any FolderScanning
@@ -117,7 +119,8 @@ public final class BrowserModel {
         folderWatch: any FolderWatching = IdleFolderWatch(),
         ratingStore: any RatingStoring = InMemoryRatingStore(),
         cloudDownloader: any CloudDownloading = UbiquitousDownloader(),
-        captureDateLoader: any CaptureDateLoading = ImageIOCaptureDateLoader()
+        captureDateLoader: any CaptureDateLoading = ImageIOCaptureDateLoader(),
+        captureDateStore: any CaptureDateStoring = MemoryCaptureDateStore()
     ) {
         self.scanner = scanner
         self.deletion = deletion
@@ -129,10 +132,15 @@ public final class BrowserModel {
         self.ratingStore = ratingStore
         self.cloudDownloader = cloudDownloader
         self.captureDateLoader = captureDateLoader
+        self.captureDateStore = captureDateStore
         self.ratings = ratingStore.load()
         let savedSort = ImageSort(defaults: recentDefaults)
         if savedSort != .filename {
             catalog.setSort(savedSort)
+        }
+        let savedDirection = ImageSortDirection(defaults: recentDefaults)
+        if savedDirection != .ascending {
+            catalog.setSortDirection(savedDirection)
         }
         self.renderGeneration = previews.generation
         previews.onGenerationChange = { [weak self] in
@@ -150,7 +158,8 @@ public final class BrowserModel {
             recentFolders: RecentFolderList(defaults: defaults),
             recentDefaults: defaults,
             folderWatch: DispatchFolderWatch(),
-            ratingStore: UserDefaultsRatingStore(defaults: defaults)
+            ratingStore: UserDefaultsRatingStore(defaults: defaults),
+            captureDateStore: CaptureDateDiskStore.live() ?? MemoryCaptureDateStore()
         )
     }
 
@@ -460,6 +469,14 @@ public final class BrowserModel {
         scheduleCaptureDateLoad()
     }
 
+    public func setSortDirection(_ direction: ImageSortDirection) {
+        guard catalog.sortDirection != direction else { return }
+        catalog.setSortDirection(direction)
+        if let recentDefaults {
+            direction.save(to: recentDefaults)
+        }
+    }
+
     private func resetCaptureDates() {
         captureDateTask?.cancel()
         captureDateTask = nil
@@ -468,22 +485,106 @@ public final class BrowserModel {
         catalog.clearCaptureDates()
     }
 
-    /// 按拍摄时间排序时，在后台读取还没读过的文件。没有拍摄时间的保持缺失，排序时排到末尾。
+    /// 打开文件夹后就预读拍摄时间。缓存命中立刻合并；未命中的分批并行读取，读完一批就重排。
     private func scheduleCaptureDateLoad() {
-        guard catalog.sort == .captureTime else { return }
         let pending = catalog.files.filter { file in
-            file.iCloudState != .notDownloaded && !captureDateAttempted.contains(file.url)
-        }.map(\.url)
+            file.iCloudState != .notDownloaded && !captureDateAttempted.contains(captureAttemptKey(file))
+        }
         guard !pending.isEmpty else { return }
-        captureDateAttempted.formUnion(pending)
+        captureDateAttempted.formUnion(pending.map(captureAttemptKey))
+
+        var knownDates: [URL: Date] = [:]
+        var misses: [ImageFile] = []
+        misses.reserveCapacity(pending.count)
+        for file in pending {
+            switch captureDateStore.knowledge(path: file.url.path, modified: file.modificationDate) {
+            case .unknown:
+                misses.append(file)
+            case .known(let date):
+                if let date {
+                    knownDates[file.url] = date
+                }
+            }
+        }
+        if !knownDates.isEmpty {
+            catalog.mergeCaptureDates(knownDates)
+        }
+        guard !misses.isEmpty else { return }
+
         let token = captureDateGeneration
         let loader = captureDateLoader
-        captureDateTask = Task.detached(priority: .userInitiated) {
-            let dates = loader.captureDates(for: pending)
-            await MainActor.run { [weak self] in
-                guard let self, token == self.captureDateGeneration else { return }
-                self.catalog.mergeCaptureDates(dates)
+        let store = captureDateStore
+        let priority: TaskPriority = catalog.sort == .captureTime ? .userInitiated : .utility
+        captureDateTask = Task.detached(priority: priority) {
+            let batchSize = 16
+            var index = 0
+            while index < misses.count {
+                if Task.isCancelled { return }
+                let end = min(index + batchSize, misses.count)
+                let batch = Array(misses[index..<end])
+                index = end
+                let reads = await Self.loadCaptureDates(batch, loader: loader, limit: 4)
+                if Task.isCancelled { return }
+                let facts = reads.compactMap { read -> CaptureDateFact? in
+                    guard let file = batch.first(where: { $0.url == read.url }) else { return nil }
+                    return CaptureDateFact(
+                        path: file.url.path,
+                        modified: file.modificationDate,
+                        capturedAt: read.capturedAt
+                    )
+                }
+                store.remember(facts)
+                let dates = reads.reduce(into: [URL: Date]()) { partial, read in
+                    if let date = read.capturedAt {
+                        partial[read.url] = date
+                    }
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, token == self.captureDateGeneration else { return }
+                    guard !dates.isEmpty else { return }
+                    self.catalog.mergeCaptureDates(dates)
+                }
             }
+        }
+    }
+
+    private func captureAttemptKey(_ file: ImageFile) -> String {
+        "\(file.url.path)|\(CaptureDateIndex.millis(file.modificationDate))"
+    }
+
+    private nonisolated static func loadCaptureDates(
+        _ files: [ImageFile],
+        loader: any CaptureDateLoading,
+        limit: Int
+    ) async -> [CaptureDateRead] {
+        await withTaskGroup(of: CaptureDateRead?.self) { group in
+            var next = 0
+            var inFlight = 0
+            var results: [CaptureDateRead] = []
+            results.reserveCapacity(files.count)
+
+            func enqueue() {
+                while inFlight < limit, next < files.count {
+                    let url = files[next].url
+                    next += 1
+                    inFlight += 1
+                    group.addTask {
+                        if Task.isCancelled { return nil }
+                        return loader.captureDates(for: [url]).first
+                    }
+                }
+            }
+
+            enqueue()
+            for await read in group {
+                inFlight -= 1
+                if let read {
+                    results.append(read)
+                }
+                if Task.isCancelled { break }
+                enqueue()
+            }
+            return results
         }
     }
 

@@ -155,30 +155,48 @@ public enum CaptureInfoFormatter {
     }
 }
 
+/// 一次元数据读取的结果。`capturedAt == nil` 表示文件里没有拍摄时间，不是还没读。
+public struct CaptureDateRead: Equatable, Sendable {
+    public var url: URL
+    public var capturedAt: Date?
+
+    public init(url: URL, capturedAt: Date?) {
+        self.url = url
+        self.capturedAt = capturedAt
+    }
+}
+
 public protocol CaptureDateLoading: Sendable {
-    func captureDates(for urls: [URL]) -> [URL: Date]
+    /// 每个请求的 URL 都要有一条结果，包括没有拍摄时间的文件。
+    func captureDates(for urls: [URL]) -> [CaptureDateRead]
+}
+
+public enum ImageIOMetadataOptions {
+    /// 只读元数据，不把像素解码进缓存。
+    public static let dictionary: [CFString: Any] = [
+        kCGImageSourceShouldCache: false
+    ]
 }
 
 public struct ImageIOCaptureDateLoader: CaptureDateLoading {
     public init() {}
 
-    public func captureDates(for urls: [URL]) -> [URL: Date] {
-        var dates: [URL: Date] = [:]
-        dates.reserveCapacity(urls.count)
+    public func captureDates(for urls: [URL]) -> [CaptureDateRead] {
+        var reads: [CaptureDateRead] = []
+        reads.reserveCapacity(urls.count)
         for url in urls {
             if Task.isCancelled { break }
-            if let date = CaptureInfoReader.captureDate(url: url) {
-                dates[url] = date
-            }
+            reads.append(CaptureDateRead(url: url, capturedAt: CaptureInfoReader.captureDate(url: url)))
         }
-        return dates
+        return reads
     }
 }
 
 public enum CaptureInfoReader {
     public static func captureDate(url: URL) -> Date? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+        let options = ImageIOMetadataOptions.dictionary as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any] else {
             return nil
         }
         return captureDate(in: props)
