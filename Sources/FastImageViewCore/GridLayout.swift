@@ -29,3 +29,17 @@ public enum GridLayout {
         return index
     }
 }
+
+public enum ThumbnailPrefetch {
+    /// 视口上下各预取这么多行，大约覆盖屏幕外几百像素。
+    public static let rows = 2
+
+    /// 当前文件上下各 `rows` 行，不含它自己。列数不足时按 1 列算。
+    public static func files(around file: ImageFile, in files: [ImageFile], columns: Int, rows: Int) -> [ImageFile] {
+        guard rows > 0, let index = files.firstIndex(where: { $0.url == file.url }) else { return [] }
+        let span = max(columns, 1) * rows
+        let start = max(0, index - span)
+        let end = min(files.count, index + 1 + span)
+        return Array(files[start..<index]) + Array(files[(index + 1)..<end])
+    }
+}

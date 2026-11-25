@@ -708,7 +708,7 @@ struct ContentView: View {
     }
 
     private func cell(_ file: ImageFile) -> some View {
-        GridCell(model: model, file: file) { makeContextMenu(for: file) }
+        GridCell(model: model, file: file, gridColumns: gridColumns) { makeContextMenu(for: file) }
     }
 
     private func isSelected(_ file: ImageFile) -> Bool {
@@ -1622,6 +1622,7 @@ private struct GridCell: View {
     @Environment(\.appTheme) private var theme
     @Bindable var model: BrowserModel
     let file: ImageFile
+    var gridColumns: Int
     var makeMenu: () -> NSMenu
     @State private var hovered = false
 
@@ -1699,7 +1700,13 @@ private struct GridCell: View {
                 makeMenu: makeMenu
             )
         }
-        .onAppear { model.thumbnailRequest(file) }
+        .onAppear {
+            model.thumbnailRequest(file)
+            model.prefetchThumbnails(around: file, columns: gridColumns)
+        }
+        .onChange(of: gridColumns) { _, columns in
+            model.prefetchThumbnails(around: file, columns: columns)
+        }
         .onDisappear { model.thumbnailRelease(file) }
     }
 

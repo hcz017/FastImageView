@@ -122,6 +122,28 @@ final class BrowserModelTests: XCTestCase {
         XCTAssertTrue(pipeline.thumbnailRequests.isEmpty)
     }
 
+    func testPrefetchThumbnailsAsksForNearbyRowsAndSkipsCloudFiles() {
+        let files = (0..<6).map { file("\($0).jpg") }
+        let cloud = ImageFile(
+            url: URL(fileURLWithPath: "/pics/cloud.jpg"),
+            filename: "cloud.jpg",
+            format: .jpeg,
+            modificationDate: .distantPast,
+            iCloudState: .notDownloaded
+        )
+        let listed = files + [cloud]
+        let (model, pipeline, _) = model(files: listed)
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success(listed))
+        pipeline.thumbnailRequests.removeAll()
+        model.prefetchThumbnails(around: files[2], columns: 2, rows: 1)
+        XCTAssertEqual(
+            pipeline.thumbnailRequests.map(\.lastPathComponent),
+            ["0.jpg", "1.jpg", "3.jpg", "4.jpg"]
+        )
+    }
+
     func testMissingFileIsRemovedWithoutUndo() {
         let files = [file("a.jpg"), file("b.jpg")]
         let (model, pipeline, _) = model(files: files)

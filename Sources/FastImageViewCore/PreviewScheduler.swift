@@ -54,6 +54,20 @@ public struct PreviewScheduler: Equatable, Sendable {
         return job.id
     }
 
+    /// 视口外的预取排在已有缩略图请求之后。已经在队列里的不降级。
+    @discardableResult
+    public mutating func enqueueThumbnailLast(url: URL, maxPixelSize: Int) -> UUID {
+        if let id = thumbnailIDByURL[url] { return id }
+        let job = PreviewJob(id: UUID(), url: url, maxPixelSize: maxPixelSize, priority: .thumbnail)
+        thumbnailJobs.insert(job, at: 0)
+        thumbnailIndex.removeAll(keepingCapacity: true)
+        for (index, existing) in thumbnailJobs.enumerated() {
+            if let existing { thumbnailIndex[existing.id] = index }
+        }
+        thumbnailIDByURL[job.url] = job.id
+        return job.id
+    }
+
     private mutating func appendThumbnail(_ job: PreviewJob) {
         thumbnailIndex[job.id] = thumbnailJobs.count
         thumbnailJobs.append(job)

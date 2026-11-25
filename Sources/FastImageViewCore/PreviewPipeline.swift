@@ -127,6 +127,17 @@ public final class LivePreviewPipeline: PreviewPipeline {
         pump()
     }
 
+    public func prefetchThumbnail(file: ImageFile) {
+        guard file.iCloudState != .notDownloaded else { return }
+        guard !failures.contains(file.url) else { return }
+        if thumbnails.image(url: file.url, maxPixelSize: PreviewMaxPixel.thumbnail, modified: file.modificationDate) != nil { return }
+        if decodingThumbnails.contains(file.url) { return }
+        if queuedIDsByURL[file.url] != nil { return }
+        let id = scheduler.enqueueThumbnailLast(url: file.url, maxPixelSize: PreviewMaxPixel.thumbnail)
+        remember(file, id: id)
+        pump()
+    }
+
     public func cancelQueuedThumbnail(url: URL) {
         for job in scheduler.cancelQueuedThumbnails(url: url) {
             untrackQueued(id: job.id, url: job.url)

@@ -166,6 +166,17 @@ final class PreviewSchedulerTests: XCTestCase {
         XCTAssertNil(scheduler.startNext(thumbnailRunning: 0, viewerRunning: 0))
     }
 
+    func testPrefetchedThumbnailWaitsBehindVisibleRequests() {
+        var scheduler = PreviewScheduler()
+        let visible = URL(fileURLWithPath: "/visible.jpg")
+        let ahead = URL(fileURLWithPath: "/ahead.jpg")
+        _ = scheduler.enqueueThumbnailFirst(url: visible, maxPixelSize: 400)
+        _ = scheduler.enqueueThumbnailLast(url: ahead, maxPixelSize: 400)
+        _ = scheduler.enqueueThumbnailLast(url: visible, maxPixelSize: 400)
+        XCTAssertEqual(scheduler.startNext(thumbnailRunning: 0, viewerRunning: 0)?.url, visible)
+        XCTAssertEqual(scheduler.startNext(thumbnailRunning: 1, viewerRunning: 0)?.url, ahead)
+    }
+
     private func drain(_ scheduler: inout PreviewScheduler) -> [PreviewJob] {
         var jobs: [PreviewJob] = []
         var thumbnails = 0

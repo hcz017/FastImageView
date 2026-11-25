@@ -23,6 +23,7 @@ public protocol PreviewPipeline: AnyObject {
     func reset()
     func cancel(url: URL)
     func requestThumbnail(file: ImageFile)
+    func prefetchThumbnail(file: ImageFile)
     func cancelQueuedThumbnail(url: URL)
     func showViewer(current: ImageFile, previous: ImageFile?, next: ImageFile?, maxPixelSize: Int)
     func showCompare(files: [ImageFile], maxPixelSize: Int)
@@ -32,6 +33,11 @@ public protocol PreviewPipeline: AnyObject {
 }
 
 public extension PreviewPipeline {
+    /// 视口外的预取。测试替身默认并进普通缩略图请求。
+    func prefetchThumbnail(file: ImageFile) {
+        requestThumbnail(file: file)
+    }
+
     /// 默认实现让测试替身无需改动即可编译。
     func showCompare(files: [ImageFile], maxPixelSize: Int) {
         guard let current = files.first else { return }
@@ -1149,6 +1155,14 @@ public final class BrowserModel {
             return
         }
         previews.requestThumbnail(file: file)
+    }
+
+    /// 当前格子上下各若干行。未下载的云端文件不预取，也不因此开始下载。
+    public func prefetchThumbnails(around file: ImageFile, columns: Int, rows: Int = ThumbnailPrefetch.rows) {
+        let nearby = ThumbnailPrefetch.files(around: file, in: catalog.filtered, columns: columns, rows: rows)
+        for item in nearby where item.iCloudState != .notDownloaded {
+            previews.prefetchThumbnail(file: item)
+        }
     }
 
     public func thumbnailRelease(_ file: ImageFile) {
