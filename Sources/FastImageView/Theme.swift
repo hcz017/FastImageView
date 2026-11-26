@@ -17,8 +17,7 @@ struct AppTheme {
     let radiusLarge: CGFloat = 12
 
     // MARK: 网格
-    let tileMinWidth: CGFloat = 168
-    let tileMaxWidth: CGFloat = 220
+    /// 默认档位见 `GridColumnCount`。每行张数固定，左右留白相同。
     let tileAspectRatio: CGFloat = 4.0 / 3.0
     let gridSpacing: CGFloat = 12
 
@@ -31,6 +30,8 @@ struct AppTheme {
     // MARK: 大图
     /// 图片信息浮层按内容收窄，超长字段在此宽度内换行。
     let captureInfoMaxWidth: CGFloat = 250
+    /// 缩放 ControlGroup 比「适合 / 100%」分段控件多出的内边距。对齐宽度时扣掉。
+    let viewerZoomWidthInset: CGFloat = 9
 
     // MARK: 格式筛选菜单
     /// 面板最小宽度；格式徽标最长 4 个字符，够放下「全部格式」即可。

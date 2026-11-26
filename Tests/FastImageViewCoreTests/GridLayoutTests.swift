@@ -22,6 +22,31 @@ final class GridLayoutTests: XCTestCase {
         XCTAssertEqual(GridLayout.rowIndex(from: 1, count: 10, columns: 4, deltaRows: -1), 1)
     }
 
+    func testColumnStopsAreTheFiveOddCountsAndPinchSnapsToThem() {
+        XCTAssertEqual(GridColumnCount.counts, [11, 9, 7, 5, 3])
+        XCTAssertEqual(GridColumnCount.stepped(7, by: -1), 9)
+        XCTAssertEqual(GridColumnCount.stepped(7, by: 1), 5)
+        XCTAssertEqual(GridColumnCount.stepped(11, by: -1), 11)
+        XCTAssertEqual(GridColumnCount.stepped(3, by: 1), 3)
+        XCTAssertEqual(GridColumnCount.clamped(8), 7)
+        XCTAssertEqual(GridColumnCount.clamped(4), 3)
+
+        let available = 1200.0
+        let spacing = 12.0
+        for columns in GridColumnCount.counts {
+            let width = GridColumnCount.fittedTileWidth(columns: columns, availableWidth: available, spacing: spacing)
+            XCTAssertEqual(GridColumnCount.nearestCount(tileWidth: width, availableWidth: available, spacing: spacing), columns)
+        }
+        let seven = GridColumnCount.fittedTileWidth(columns: 7, availableWidth: available, spacing: spacing)
+        let five = GridColumnCount.fittedTileWidth(columns: 5, availableWidth: available, spacing: spacing)
+        let towardFive = seven + (five - seven) * 0.6
+        XCTAssertEqual(GridColumnCount.nearestCount(tileWidth: towardFive, availableWidth: available, spacing: spacing), 5)
+
+        XCTAssertTrue(GridColumnCount.hidesFormatBadge(columns: 11))
+        XCTAssertTrue(GridColumnCount.hidesFormatBadge(columns: 9))
+        XCTAssertFalse(GridColumnCount.hidesFormatBadge(columns: 7))
+    }
+
     func testThumbnailPrefetchCoversRowsAroundTheCurrentFile() {
         let files = (0..<10).map { file($0) }
         XCTAssertEqual(

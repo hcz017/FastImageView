@@ -14,6 +14,10 @@ struct ContentView: View {
     @State private var panOrigin: ImagePan?
     @State private var comparePanOrigin: ImagePan?
     @State private var gridColumns = 1
+    @AppStorage(GridColumnCount.defaultsKey) private var storedColumnCount = GridColumnCount.defaultCount
+    /// 捏合过程中的格子宽度。松手后换算成列数并清掉。
+    @State private var liveThumbnailWidth: Double?
+    @State private var gridContentWidth = 0.0
     @State private var pendingSearchFocus = false
     @State private var formatMenuPresented = false
     @State private var ratingMenuPresented = false
@@ -81,14 +85,43 @@ struct ContentView: View {
                     .help("打开文件夹 (⌘O)")
                 }
             }
-            ToolbarItemGroup(placement: .primaryAction) {
-                gridToolbarItems
-                viewerToolbarItems
-                compareToolbarItems
+            if model.mode == .grid {
+                ToolbarItem(placement: .primaryAction) {
+                    thumbnailScaleControl
+                }
+                ToolbarGroupBreak()
+                ToolbarItemGroup(placement: .primaryAction) {
+                    formatMenu
+                    ratingMenu
+                    sortMenu
+                }
+                ToolbarGroupBreak()
+                ToolbarItemGroup(placement: .primaryAction) {
+                    compareButton
+                    if model.catalog.selectedFile != nil {
+                        trashButton
+                    }
+                }
+                if model.isScanning {
+                    ToolbarGroupBreak()
+                    ToolbarItem(placement: .primaryAction) {
+                        scanningIndicator
+                    }
+                }
             }
-            ToolbarItem(placement: .destructiveAction) {
-                if model.mode != .noFolder, model.mode != .compare, model.catalog.selectedFile != nil {
+            if model.mode == .viewer, model.catalog.selectedFile != nil {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    viewerToolbarItems
+                }
+                ToolbarGroupBreak()
+                ToolbarItemGroup(placement: .primaryAction) {
+                    captureInfoButton
                     trashButton
+                }
+            }
+            if model.mode == .compare, !model.compareFiles.isEmpty {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    compareToolbarItems
                 }
             }
         }
@@ -161,7 +194,8 @@ struct ContentView: View {
                 toasts: toasts,
                 ratingFeedback: ratingFeedback,
                 gridColumns: gridColumns,
-                filterMenuPresented: formatMenuPresented || ratingMenuPresented
+                filterMenuPresented: formatMenuPresented || ratingMenuPresented,
+                onGridMagnify: adjustGridThumbnail
             )
         }
         .alert("无法完成操作", isPresented: errorPresented) {
@@ -220,64 +254,79 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder
-    private var gridToolbarItems: some View {
-        if model.mode == .grid {
-            formatMenu
-            ratingMenu
-            sortMenu
-            compareButton
-            if model.isScanning {
-                ProgressView()
-                    .controlSize(.small)
-                    .help("正在读取文件夹…")
-                    .accessibilityLabel("正在读取文件夹")
-            }
-        }
+    private var scanningIndicator: some View {
+        ProgressView()
+            .controlSize(.small)
+            .help("正在读取文件夹…")
+            .accessibilityLabel("正在读取文件夹")
     }
 
     @ViewBuilder
     private var viewerToolbarItems: some View {
         if model.mode == .viewer, model.catalog.selectedFile != nil {
+            let controlWidth = viewerToolbarControlWidth - theme.viewerZoomWidthInset
+            let zoomButtonWidth = controlWidth * 0.28
             ControlGroup {
                 Button {
                     model.zoom(by: 1 / ZoomMath.step, screenLongEdge: screenLongEdge())
                 } label: {
                     Image(systemName: "minus.magnifyingglass")
                 }
+                .frame(width: zoomButtonWidth)
                 .help("缩小 (⌘−)")
                 .accessibilityLabel("缩小")
                 Text(model.zoomLabel)
                     .font(.caption.monospacedDigit())
-                    .frame(minWidth: 44)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .frame(width: controlWidth - zoomButtonWidth * 2)
                     .accessibilityLabel("缩放 \(model.zoomLabel)")
                 Button {
                     model.zoom(by: ZoomMath.step, screenLongEdge: screenLongEdge())
                 } label: {
                     Image(systemName: "plus.magnifyingglass")
                 }
+                .frame(width: zoomButtonWidth)
                 .help("放大 (⌘+)")
                 .accessibilityLabel("放大")
             }
+            .fixedSize()
             ControlGroup {
                 Picker("显示方式", selection: fitPickerSelection) {
                     Text("适合").tag(Optional(ViewerFit.fit))
                     Text("100%").tag(Optional(ViewerFit.actual))
                 }
                 .pickerStyle(.segmented)
-                .fixedSize()
                 .help("适合窗口 (0) / 实际像素 (1)")
                 .accessibilityLabel("显示方式")
-                Button {
-                    showCaptureInfo.toggle()
-                } label: {
-                    Image(systemName: showCaptureInfo ? "info.circle.fill" : "info.circle")
-                }
-                .help(showCaptureInfo ? "隐藏图片信息 (I)" : "显示图片信息 (I)")
-                .accessibilityLabel("图片信息")
-                .accessibilityValue(showCaptureInfo ? "显示中" : "已隐藏")
             }
+            .fixedSize()
         }
+    }
+
+    /// 与「适合 / 100%」分段控件的固有宽度一致，供缩放控件对齐。
+    private var viewerToolbarControlWidth: CGFloat {
+        let control = NSSegmentedControl(
+            labels: ["适合", "100%"],
+            trackingMode: .selectOne,
+            target: nil,
+            action: nil
+        )
+        control.controlSize = .large
+        control.segmentStyle = .separated
+        control.sizeToFit()
+        return control.fittingSize.width
+    }
+
+    private var captureInfoButton: some View {
+        Button {
+            showCaptureInfo.toggle()
+        } label: {
+            Image(systemName: showCaptureInfo ? "info.circle.fill" : "info.circle")
+        }
+        .help(showCaptureInfo ? "隐藏图片信息 (I)" : "显示图片信息 (I)")
+        .accessibilityLabel("图片信息")
+        .accessibilityValue(showCaptureInfo ? "显示中" : "已隐藏")
     }
 
     @ViewBuilder
@@ -319,28 +368,32 @@ struct ContentView: View {
                 .accessibilityLabel("放大")
             }
             ControlGroup {
-                Toggle("适合窗口", isOn: compareFitToggle)
-                    .help("适合窗口")
-                Toggle("实际像素", isOn: compareActualToggle)
-                    .help("实际像素")
+                Picker("显示方式", selection: compareFitPickerSelection) {
+                    Text("适合").tag(Optional(ViewerFit.fit))
+                    Text("100%").tag(Optional(ViewerFit.actual))
+                }
+                .pickerStyle(.segmented)
+                .help("适合窗口 (0) / 实际像素 (1)")
+                .accessibilityLabel("显示方式")
             }
+            .fixedSize()
         }
     }
 
-    private var compareFitToggle: Binding<Bool> {
-        Binding(
-            get: { model.compareZoom == .fit },
-            set: { if $0 { model.setCompareFit(.fit, screenLongEdge: screenLongEdge()) } }
-        )
-    }
-
-    private var compareActualToggle: Binding<Bool> {
+    /// 自定义缩放时两个分段都不高亮，由左侧百分比说明当前比例。
+    private var compareFitPickerSelection: Binding<ViewerFit?> {
         Binding(
             get: {
-                if case .actual = model.compareZoom { return true }
-                return false
+                switch model.compareZoom {
+                case .fit: return .fit
+                case .actual: return .actual
+                case .multiple: return nil
+                }
             },
-            set: { if $0 { model.setCompareFit(.actual, screenLongEdge: screenLongEdge()) } }
+            set: { fit in
+                guard let fit else { return }
+                model.setCompareFit(fit, screenLongEdge: screenLongEdge())
+            }
         )
     }
 
@@ -615,6 +668,55 @@ struct ContentView: View {
         sortMenuPresented = false
     }
 
+    private var thumbnailScaleControl: some View {
+        let columns = GridColumnCount.clamped(storedColumnCount)
+        return ControlGroup {
+            Button {
+                storedColumnCount = GridColumnCount.stepped(columns, by: -1)
+                liveThumbnailWidth = nil
+            } label: {
+                Image(systemName: "minus")
+            }
+            .help("缩小缩略图")
+            .accessibilityLabel("缩小缩略图")
+            .disabled(columns == GridColumnCount.counts.first)
+            Button {
+                storedColumnCount = GridColumnCount.stepped(columns, by: 1)
+                liveThumbnailWidth = nil
+            } label: {
+                Image(systemName: "plus")
+            }
+            .help("放大缩略图")
+            .accessibilityLabel("放大缩略图")
+            .disabled(columns == GridColumnCount.counts.last)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("缩略图大小")
+    }
+
+    private func adjustGridThumbnail(_ event: NSEvent) {
+        let spacing = Double(theme.gridSpacing)
+        let available = gridContentWidth
+        guard available > 0 else { return }
+        let docked = GridColumnCount.fittedTileWidth(
+            columns: GridColumnCount.clamped(storedColumnCount),
+            availableWidth: available,
+            spacing: spacing
+        )
+        let current = liveThumbnailWidth ?? docked
+        let next = GridColumnCount.scaledWidth(
+            current,
+            magnification: event.magnification,
+            minimum: GridColumnCount.fittedTileWidth(columns: GridColumnCount.counts[0], availableWidth: available, spacing: spacing),
+            maximum: GridColumnCount.fittedTileWidth(columns: GridColumnCount.counts[GridColumnCount.counts.count - 1], availableWidth: available, spacing: spacing)
+        )
+        liveThumbnailWidth = next
+        if event.phase.contains(.ended) || event.phase.contains(.cancelled) || event.phase.isEmpty {
+            storedColumnCount = GridColumnCount.nearestCount(tileWidth: next, availableWidth: available, spacing: spacing)
+            liveThumbnailWidth = nil
+        }
+    }
+
     private var trashHelp: String {
         let count = model.catalog.deletionTargets.count
         if count > 1 { return "将 \(count) 张移到废纸篓 (Delete)" }
@@ -653,53 +755,70 @@ struct ContentView: View {
 
     // MARK: - 网格
 
+    @ViewBuilder
     private var grid: some View {
-        let columns = [
-            GridItem(
-                .adaptive(minimum: theme.tileMinWidth, maximum: theme.tileMaxWidth),
-                spacing: theme.gridSpacing
+        if model.catalog.filtered.isEmpty {
+            StatePlaceholder(
+                icon: "photo.on.rectangle.angled",
+                message: "没有匹配的图片",
+                actionTitle: "清除筛选",
+                action: clearFilters
             )
-        ]
-        return Group {
-            if model.catalog.filtered.isEmpty {
-                StatePlaceholder(
-                    icon: "photo.on.rectangle.angled",
-                    message: "没有匹配的图片",
-                    actionTitle: "清除筛选",
-                    action: clearFilters
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                GeometryReader { geo in
-                    let columnCount = GridLayout.columnCount(
-                        availableWidth: max(0, Double(geo.size.width) - Double(theme.spacingLG) * 2),
-                        minimum: Double(theme.tileMinWidth),
-                        maximum: Double(theme.tileMaxWidth),
-                        spacing: Double(theme.gridSpacing)
-                    )
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVGrid(columns: columns, spacing: theme.gridSpacing) {
-                                ForEach(model.catalog.filtered) { file in
-                                    cell(file).id(file.url)
-                                }
-                            }
-                            .padding(theme.spacingLG)
-                        }
-                        .onAppear {
-                            gridColumns = columnCount
-                            revealSelection(using: proxy)
-                        }
-                        .onChange(of: columnCount) { _, count in
-                            gridColumns = count
-                        }
-                        .onChange(of: model.catalog.selectionID) { _, _ in
-                            revealSelection(using: proxy)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            gridScroller
+        }
+    }
+
+    private var gridScroller: some View {
+        let spacing = theme.gridSpacing
+        let margin = theme.spacingLG
+        return GeometryReader { geo in
+            let available = max(0, Double(geo.size.width) - Double(margin) * 2)
+            let layout = gridLayout(availableWidth: available, spacing: Double(spacing))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(columns: layout.columns, spacing: spacing) {
+                        ForEach(model.catalog.filtered) { file in
+                            cell(file).id(file.url)
                         }
                     }
+                    .padding(.horizontal, margin)
+                    .padding(.vertical, margin)
+                    .frame(maxWidth: .infinity)
+                    .animation(liveThumbnailWidth == nil ? theme.animationFast : nil, value: layout.columnCount)
+                }
+                .onAppear {
+                    gridContentWidth = available
+                    gridColumns = layout.columnCount
+                    revealSelection(using: proxy)
+                }
+                .onChange(of: available) { _, width in
+                    gridContentWidth = width
+                }
+                .onChange(of: layout.columnCount) { _, count in
+                    gridColumns = count
+                }
+                .onChange(of: model.catalog.selectionID) { _, _ in
+                    revealSelection(using: proxy)
                 }
             }
         }
+    }
+
+    private func gridLayout(availableWidth: Double, spacing: Double) -> (columns: [GridItem], columnCount: Int) {
+        if let liveThumbnailWidth {
+            let width = CGFloat(liveThumbnailWidth)
+            let count = GridLayout.columnCount(
+                availableWidth: availableWidth,
+                minimum: liveThumbnailWidth,
+                maximum: liveThumbnailWidth,
+                spacing: spacing
+            )
+            return ([GridItem(.adaptive(minimum: width, maximum: width), spacing: CGFloat(spacing))], count)
+        }
+        let count = GridColumnCount.clamped(storedColumnCount)
+        return (Array(repeating: GridItem(.flexible(), spacing: CGFloat(spacing)), count: count), count)
     }
 
     private func revealSelection(using proxy: ScrollViewProxy) {
@@ -708,7 +827,12 @@ struct ContentView: View {
     }
 
     private func cell(_ file: ImageFile) -> some View {
-        GridCell(model: model, file: file, gridColumns: gridColumns) { makeContextMenu(for: file) }
+        GridCell(
+            model: model,
+            file: file,
+            gridColumns: gridColumns,
+            showsFormatBadge: !GridColumnCount.hidesFormatBadge(columns: gridColumns)
+        ) { makeContextMenu(for: file) }
     }
 
     private func isSelected(_ file: ImageFile) -> Bool {
@@ -1403,6 +1527,15 @@ private final class RatingFeedbackModel: ObservableObject {
     }
 }
 
+/// macOS 26 起，相邻工具栏项会共用一块背景。固定间距把它们拆成独立的组。
+private struct ToolbarGroupBreak: ToolbarContent {
+    var body: some ToolbarContent {
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+    }
+}
+
 /// 设置分级时弹入黄色徽标；取消分级时先褪色，再由外层淡出。
 private struct RatingFeedbackBadge: View {
     @Environment(\.appTheme) private var theme
@@ -1623,6 +1756,7 @@ private struct GridCell: View {
     @Bindable var model: BrowserModel
     let file: ImageFile
     var gridColumns: Int
+    var showsFormatBadge: Bool
     var makeMenu: () -> NSMenu
     @State private var hovered = false
 
@@ -1642,7 +1776,9 @@ private struct GridCell: View {
                     .strokeBorder(theme.tileStroke, lineWidth: 1)
             }
             .overlay(alignment: .bottomLeading) {
-                formatBadge(file.format)
+                if showsFormatBadge {
+                    formatBadge(file.format)
+                }
             }
             .overlay(alignment: .bottomTrailing) {
                 if let level = model.rating(for: file) {
@@ -1884,6 +2020,7 @@ private struct EventMonitor: NSViewRepresentable {
     var ratingFeedback: RatingFeedbackModel
     var gridColumns: Int
     var filterMenuPresented: Bool
+    var onGridMagnify: (NSEvent) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -1902,6 +2039,7 @@ private struct EventMonitor: NSViewRepresentable {
         context.coordinator.ratingFeedback = ratingFeedback
         context.coordinator.gridColumns = gridColumns
         context.coordinator.filterMenuPresented = filterMenuPresented
+        context.coordinator.onGridMagnify = onGridMagnify
         nsView.coordinator = context.coordinator
     }
 
@@ -1913,6 +2051,7 @@ private struct EventMonitor: NSViewRepresentable {
         var ratingFeedback: RatingFeedbackModel?
         var gridColumns = 1
         var filterMenuPresented = false
+        var onGridMagnify: ((NSEvent) -> Void)?
 
         func handleKeyDown(_ event: NSEvent) -> NSEvent? {
             guard let model else { return event }
@@ -2019,7 +2158,10 @@ private struct EventMonitor: NSViewRepresentable {
             case .compare:
                 model.applyCompareMagnification(event.magnification, screenLongEdge: screenLongEdge())
                 return nil
-            case .grid, .noFolder:
+            case .grid:
+                onGridMagnify?(event)
+                return nil
+            case .noFolder:
                 return event
             }
         }
