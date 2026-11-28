@@ -61,23 +61,17 @@ public enum GridColumnCount {
         return max(1, (availableWidth - (columns - 1) * spacing) / columns)
     }
 
-    public static func scaledWidth(
-        _ width: Double,
-        magnification: Double,
-        minimum: Double,
-        maximum: Double
-    ) -> Double {
-        let lower = min(minimum, maximum)
-        let upper = max(minimum, maximum)
-        return min(max(width * (1 + magnification), lower), upper)
-    }
-
     /// 松手后停到格子宽度最接近的一档，和加减号用的是同一组列数。
+    /// 按比例而不是绝对值比较，缩小时不会被大格子那一档「吸」得太远。
     public static func nearestCount(tileWidth: Double, availableWidth: Double, spacing: Double) -> Int {
         guard availableWidth > 0 else { return defaultCount }
+        func distance(_ columns: Int) -> Double {
+            let width = fittedTileWidth(columns: columns, availableWidth: availableWidth, spacing: spacing)
+            return abs(width - tileWidth) / max(width, 1)
+        }
         return counts.min { lhs, rhs in
-            let left = abs(fittedTileWidth(columns: lhs, availableWidth: availableWidth, spacing: spacing) - tileWidth)
-            let right = abs(fittedTileWidth(columns: rhs, availableWidth: availableWidth, spacing: spacing) - tileWidth)
+            let left = distance(lhs)
+            let right = distance(rhs)
             if left == right { return lhs < rhs }
             return left < right
         } ?? defaultCount

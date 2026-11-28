@@ -48,14 +48,15 @@ Scripts/package-app.sh [目标目录]
   - `PreviewPipeline.swift` / `PreviewScheduler.swift` / `ImageByteCache.swift` / `ThumbnailDiskStore.swift` —— 缩略图/大图解码管线、调度、内存字节缓存与磁盘缩略图缓存（SHA256 键）。
   - `DeletionService.swift` —— 移入废纸篓与恢复，含可注入的 `TrashStorage`。
   - `KeyRouting.swift` / `DropRouting.swift` / `CopyRouting.swift` —— 纯函数式的按键/拖放/拷贝决策。
-  - `ViewerZoom.swift` / `PreviewSizing.swift` / `GridLayout.swift` / `ScrollAccumulator.swift` —— 缩放、尺寸、网格布局、滚轮累计等纯计算。
+  - `ViewerZoom.swift` / `PreviewSizing.swift` / `GridLayout.swift` / `GridZoom.swift` / `ScrollAccumulator.swift` —— 缩放、尺寸、网格布局与网格缩放几何、滚轮累计等纯计算。
   - `CaptureInfo.swift` —— 从 EXIF 提取拍摄信息（相机、镜头、光圈等）。
   - `GIFPlayback.swift` —— GIF 动图播放逻辑（第一帧之外的帧）。
   - `FolderWatch.swift` —— 目录变化监听（DispatchSource，可替换为 `IdleFolderWatch` 空实现）。
   - `RecentFolderList.swift` —— 「打开最近」列表（UserDefaults 持久化）。
 - `Sources/FastImageView` —— SwiftUI/AppKit 可执行层：
   - `FastImageViewApp.swift` —— `@main` 入口、菜单命令（打开/搜索/撤销/拷贝/缩放等，通过 `NotificationCenter` 转发到视图）。
-  - `ContentView.swift` —— 单一大视图（约 1300 行）：空状态、加载状态、网格、大图、右键菜单、toast、事件监听（`NSViewRepresentable` 桥接）。
+  - `ContentView.swift` —— 单一大视图（约 2000 行）：空状态、加载状态、大图、右键菜单、toast、事件监听（`NSViewRepresentable` 桥接）。
+  - `GridBrowserView.swift` —— 缩略图网格；`GridZoomController` 以「格子宽度」为唯一缩放状态，捏合直接改宽度，加减号/松手用弹簧过渡。
   - `Theme.swift` —— `AppTheme` 集中管理所有配色/间距/圆角常量，经 `\.appTheme` environment 注入。规则：**视图里不允许出现硬编码颜色/字号/间距**，新视觉常量一律加到这里。
   - `Clipboard.swift` / `ViewerExtras.swift` —— 剪贴板写入与大图辅助视图。
 - `Tests/FastImageViewCoreTests` —— 只测 Core 层（约 20 个 XCTest 文件），fixture 在 `Fixtures/`（`sample.jpg`、`sample.png`，经 `Package.swift` 的 `resources: [.copy("Fixtures")]` 打包）。
