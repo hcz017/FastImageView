@@ -1,21 +1,6 @@
 import Foundation
 
 public enum GridLayout {
-    /// Matches `LazyVGrid` adaptive columns: as many as fit at `minimum`, without growing past `maximum`.
-    public static func columnCount(availableWidth: Double, minimum: Double, maximum: Double, spacing: Double) -> Int {
-        guard availableWidth > 0, minimum > 0 else { return 1 }
-        let stride = minimum + spacing
-        var count = max(1, Int(floor((availableWidth + spacing) / stride)))
-        while count < 64 {
-            let width = (availableWidth - Double(count - 1) * spacing) / Double(count)
-            let next = count + 1
-            let nextWidth = (availableWidth - Double(next - 1) * spacing) / Double(next)
-            if width <= maximum || nextWidth < minimum { break }
-            count = next
-        }
-        return count
-    }
-
     /// Move by whole rows. A short last row still accepts a downward move from the row above.
     public static func rowIndex(from index: Int, count: Int, columns: Int, deltaRows: Int) -> Int {
         guard count > 0, columns > 0, index >= 0, index < count, deltaRows != 0 else { return index }
@@ -59,22 +44,6 @@ public enum GridColumnCount {
     public static func fittedTileWidth(columns: Int, availableWidth: Double, spacing: Double) -> Double {
         let columns = Double(max(columns, 1))
         return max(1, (availableWidth - (columns - 1) * spacing) / columns)
-    }
-
-    /// 松手后停到格子宽度最接近的一档，和加减号用的是同一组列数。
-    /// 按比例而不是绝对值比较，缩小时不会被大格子那一档「吸」得太远。
-    public static func nearestCount(tileWidth: Double, availableWidth: Double, spacing: Double) -> Int {
-        guard availableWidth > 0 else { return defaultCount }
-        func distance(_ columns: Int) -> Double {
-            let width = fittedTileWidth(columns: columns, availableWidth: availableWidth, spacing: spacing)
-            return abs(width - tileWidth) / max(width, 1)
-        }
-        return counts.min { lhs, rhs in
-            let left = distance(lhs)
-            let right = distance(rhs)
-            if left == right { return lhs < rhs }
-            return left < right
-        } ?? defaultCount
     }
 
     /// 显示张数最多的两档（11 列和 9 列）不叠加格式图标。

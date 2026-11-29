@@ -4,70 +4,26 @@ import FastImageViewCore
 
 // MARK: - 缩放状态
 
-/// 网格缩放状态。格子宽度由当前档位换算得到：
-/// - 加减号直接切换档位，格子大小立即变化、不做过渡动画；
-/// - 列数始终由宽度推算，视图按固定宽度重排。
+/// 网格每行张数状态。加减号直接切换档位，格子宽度由档位和可用宽度换算。
 @MainActor
 @Observable
 final class GridZoomController {
     /// 当前档位（每行张数），会写入 UserDefaults。
     private(set) var columns: Int
-    /// 当前格子宽度；`nil` 表示还没拿到可用宽度。
-    private(set) var tileWidth: Double?
-    private(set) var availableWidth: Double = 0
-
-    private var spacing = Double(AppTheme().gridSpacing)
     private let defaults: UserDefaults
-    private var persistedColumns: Int
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let stored = defaults.object(forKey: GridColumnCount.defaultsKey) as? Int
             ?? GridColumnCount.defaultCount
-        let restored = GridColumnCount.clamped(stored)
-        columns = restored
-        persistedColumns = restored
-    }
-
-    /// 视图量到内容宽度后调用。窗口缩放时按当前档位重新铺满。
-    func configure(availableWidth: Double, spacing: Double) {
-        let previousWidth = self.availableWidth
-        let previousSpacing = self.spacing
-        self.spacing = spacing
-        self.availableWidth = availableWidth
-        guard availableWidth > 0 else { return }
-        guard let current = tileWidth else {
-            tileWidth = restingWidth
-            return
-        }
-        let restingBefore = GridZoom.restingWidth(
-            columns: columns,
-            availableWidth: previousWidth,
-            spacing: previousSpacing
-        )
-        let wasAtRest = abs(current - restingBefore) < 0.5
-        if abs(availableWidth - previousWidth) > 0.5, wasAtRest {
-            tileWidth = restingWidth
-        }
+        columns = GridColumnCount.clamped(stored)
     }
 
     /// 工具栏减号（`delta < 0`，格子变小）或加号（`delta > 0`，格子变大）。
     func step(by delta: Int) {
-        guard availableWidth > 0 else { return }
         let next = GridColumnCount.stepped(columns, by: delta)
         guard next != columns else { return }
         columns = next
-        persist()
-        tileWidth = restingWidth
-    }
-
-    var restingWidth: Double {
-        GridZoom.restingWidth(columns: columns, availableWidth: availableWidth, spacing: spacing)
-    }
-
-    private func persist() {
-        guard columns != persistedColumns else { return }
-        persistedColumns = columns
         defaults.set(columns, forKey: GridColumnCount.defaultsKey)
     }
 }
@@ -105,7 +61,7 @@ struct GridBrowserView: View {
                     ZoomGridContent(
                         model: model,
                         files: model.catalog.filtered,
-                        width: zoom.tileWidth ?? GridZoom.restingWidth(
+                        width: GridZoom.restingWidth(
                             columns: zoom.columns,
                             availableWidth: available,
                             spacing: spacing
@@ -117,11 +73,7 @@ struct GridBrowserView: View {
                     )
                 }
                 .onAppear {
-                    zoom.configure(availableWidth: available, spacing: spacing)
                     revealSelection(using: proxy)
-                }
-                .onChange(of: available) { _, width in
-                    zoom.configure(availableWidth: width, spacing: spacing)
                 }
                 .onChange(of: model.catalog.selectionID) { _, _ in
                     revealSelection(using: proxy)
