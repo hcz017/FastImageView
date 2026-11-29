@@ -31,8 +31,8 @@ struct FastImageViewApp: App {
         Window("FastImageView", id: "browser") {
             ContentView(model: model)
                 .environment(\.appTheme, AppTheme())
-                .preferredColorScheme(preferredScheme)
                 .background(SingleWindow())
+                .background(AppearanceApplier(scheme: preferredScheme))
                 .onAppear { appDelegate.attach(model) }
         }
         .commands {
@@ -129,6 +129,39 @@ struct FastImageViewApp: App {
             }
             .padding()
             .frame(width: 320)
+        }
+    }
+}
+
+/// 把外观偏好应用到整个 App。直接设置 `NSApp.appearance`，让工具栏等 AppKit
+/// 托管视图立即跟随；只用 `preferredColorScheme` 时工具栏要等窗口重新激活才刷新。
+private struct AppearanceApplier: NSViewRepresentable {
+    let scheme: ColorScheme?
+
+    func makeNSView(context: Context) -> NSView {
+        apply()
+        return NSView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        apply()
+    }
+
+    private func apply() {
+        let appearance: NSAppearance?
+        switch scheme {
+        case .light:
+            appearance = NSAppearance(named: .aqua)
+        case .dark:
+            appearance = NSAppearance(named: .darkAqua)
+        default:
+            appearance = nil
+        }
+        if NSApp.appearance !== appearance {
+            NSApp.appearance = appearance
+        }
+        for window in NSApp.windows where window.appearance !== appearance {
+            window.appearance = appearance
         }
     }
 }
