@@ -6,7 +6,9 @@ import FastImageViewCore
 struct FastImageViewApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var model = BrowserModel.live()
+    @State private var updates = UpdateCoordinator.live()
     @AppStorage(AppearancePreference.defaultsKey) private var appearance = AppearancePreference.system.rawValue
+    @AppStorage(UpdatePreferences.autoCheckKey) private var autoCheckUpdates = true
 
     /// system 返回 nil，窗口跟随系统外观。
     private var preferredScheme: ColorScheme? {
@@ -27,12 +29,34 @@ struct FastImageViewApp: App {
         }
     }
 
+    private var updatePanelPresented: Binding<Bool> {
+        Binding(
+            get: { updates.isPresented },
+            set: { if !$0 { updates.dismiss() } }
+        )
+    }
+
+    /// 启动 3 秒后检查一次，避免与首屏扫描、解码抢资源。
+    private func runAutomaticUpdateCheck() async {
+        let enabled = autoCheckUpdates
+        do {
+            try await Task.sleep(for: .seconds(3))
+        } catch {
+            return
+        }
+        await updates.checkAutomatically(enabled: enabled)
+    }
+
     var body: some Scene {
         Window("FastImageView", id: "browser") {
             ContentView(model: model)
                 .environment(\.appTheme, AppTheme())
                 .background(SingleWindow())
                 .background(AppearanceApplier(scheme: preferredScheme))
+                .sheet(isPresented: updatePanelPresented) {
+                    UpdatePanel(updates: updates)
+                }
+                .task { await runAutomaticUpdateCheck() }
                 .onAppear { appDelegate.attach(model) }
         }
         .commands {
@@ -112,6 +136,11 @@ struct FastImageViewApp: App {
             }
             CommandGroup(replacing: .appInfo) {
                 Button("关于 FastImageView") { showAbout() }
+                Divider()
+                Button("检查更新…") {
+                    Task { await updates.checkUpdates(manual: true) }
+                }
+                .disabled(updates.isBusy)
             }
             CommandGroup(replacing: .help) {
                 Button("键盘快捷键…") { showShortcutsHelp() }
@@ -126,6 +155,8 @@ struct FastImageViewApp: App {
                     Text("深色").tag(AppearancePreference.dark.rawValue)
                 }
                 .pickerStyle(.segmented)
+                Divider()
+                Toggle("自动检查更新", isOn: $autoCheckUpdates)
             }
             .padding()
             .frame(width: 320)

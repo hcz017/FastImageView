@@ -53,6 +53,10 @@ struct AppTheme {
         ratingBadgeColor
     }
 
+    // MARK: 更新面板
+    let updatePanelWidth: CGFloat = 460
+    let updatePanelHeight: CGFloat = 360
+
     // MARK: 动效（视图统一引用，不写字面量时长）
     let animationFast = Animation.easeOut(duration: 0.15)
     let animationMedium = Animation.easeOut(duration: 0.2)
