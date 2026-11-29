@@ -4,24 +4,20 @@ import FastImageViewCore
 
 // MARK: - 缩放状态
 
-/// 网格缩放状态。格子宽度是唯一可变的值：
-/// - 捏合直接改宽度，连续跟随手指、不吸附；
-/// - 加减号和松手停靠时，用弹簧把宽度过渡到目标档位；
-/// - 列数始终由宽度推算，视图逐帧重排，所以不会出现「换布局」的跳变。
+/// 网格缩放状态。格子宽度由当前档位换算得到：
+/// - 加减号直接切换档位，格子大小立即变化、不做过渡动画；
+/// - 列数始终由宽度推算，视图按固定宽度重排。
 @MainActor
 @Observable
 final class GridZoomController {
-    /// 停靠档位（每行张数），会写入 UserDefaults。
+    /// 当前档位（每行张数），会写入 UserDefaults。
     private(set) var columns: Int
     /// 当前格子宽度；`nil` 表示还没拿到可用宽度。
     private(set) var tileWidth: Double?
     private(set) var availableWidth: Double = 0
 
     private var spacing = Double(AppTheme().gridSpacing)
-    private var animation = AppTheme().gridZoomSpring
     private let defaults: UserDefaults
-    private var isPinching = false
-    private var settleTask: Task<Void, Never>?
     private var persistedColumns: Int
 
     init(defaults: UserDefaults = .standard) {
@@ -33,13 +29,11 @@ final class GridZoomController {
         persistedColumns = restored
     }
 
-    /// 视图量到内容宽度后调用。停在档位上时，窗口缩放要按当前档位重新铺满；
-    /// 捏合中或收尾动画中则保持宽度，不打断手指或动画。
-    func configure(availableWidth: Double, spacing: Double, animation: Animation) {
+    /// 视图量到内容宽度后调用。窗口缩放时按当前档位重新铺满。
+    func configure(availableWidth: Double, spacing: Double) {
         let previousWidth = self.availableWidth
         let previousSpacing = self.spacing
         self.spacing = spacing
-        self.animation = animation
         self.availableWidth = availableWidth
         guard availableWidth > 0 else { return }
         guard let current = tileWidth else {
@@ -52,7 +46,7 @@ final class GridZoomController {
             spacing: previousSpacing
         )
         let wasAtRest = abs(current - restingBefore) < 0.5
-        if abs(availableWidth - previousWidth) > 0.5, wasAtRest, !isPinching {
+        if abs(availableWidth - previousWidth) > 0.5, wasAtRest {
             tileWidth = restingWidth
         }
     }
@@ -60,82 +54,15 @@ final class GridZoomController {
     /// 工具栏减号（`delta < 0`，格子变小）或加号（`delta > 0`，格子变大）。
     func step(by delta: Int) {
         guard availableWidth > 0 else { return }
-        cancelSettleTask()
-        isPinching = false
         let next = GridColumnCount.stepped(columns, by: delta)
         guard next != columns else { return }
         columns = next
         persist()
-        withAnimation(animation) {
-            tileWidth = restingWidth
-        }
-    }
-
-    /// 触控板捏合。`event.magnification` 是相对上一次的增量，所以按比例累乘。
-    func applyMagnification(_ event: NSEvent) {
-        let magnification = Double(event.magnification)
-        let phase = event.phase
-        if phase.contains(.ended) || phase.contains(.cancelled) {
-            if magnification != 0 {
-                magnify(by: magnification)
-            }
-            settle()
-            return
-        }
-        isPinching = true
-        cancelSettleTask()
-        magnify(by: magnification)
-        if phase.isEmpty {
-            // 没有手势阶段的捏合事件：停顿一下再停靠，避免每个事件都触发一次收尾。
-            scheduleSettleAfterPause()
-        }
-    }
-
-    /// 不带 AppKit 的捏合入口，方便单独验证缩放手感。
-    func magnify(by magnification: Double) {
-        guard availableWidth > 0 else { return }
-        let current = tileWidth ?? restingWidth
-        tileWidth = GridZoom.magnifiedWidth(
-            current,
-            magnification: magnification,
-            availableWidth: availableWidth,
-            spacing: spacing
-        )
+        tileWidth = restingWidth
     }
 
     var restingWidth: Double {
         GridZoom.restingWidth(columns: columns, availableWidth: availableWidth, spacing: spacing)
-    }
-
-    /// 松手停靠到最近的档位。没有手势阶段的事件也会在停顿后走到这里。
-    func settle() {
-        cancelSettleTask()
-        isPinching = false
-        guard availableWidth > 0, let width = tileWidth else { return }
-        let result = GridZoom.settled(width, availableWidth: availableWidth, spacing: spacing)
-        columns = result.columns
-        persist()
-        guard abs(result.width - width) >= 0.25 else {
-            tileWidth = result.width
-            return
-        }
-        withAnimation(animation) {
-            tileWidth = result.width
-        }
-    }
-
-    private func scheduleSettleAfterPause() {
-        cancelSettleTask()
-        settleTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(160))
-            guard !Task.isCancelled else { return }
-            self?.settle()
-        }
-    }
-
-    private func cancelSettleTask() {
-        settleTask?.cancel()
-        settleTask = nil
     }
 
     private func persist() {
@@ -190,11 +117,11 @@ struct GridBrowserView: View {
                     )
                 }
                 .onAppear {
-                    zoom.configure(availableWidth: available, spacing: spacing, animation: theme.gridZoomSpring)
+                    zoom.configure(availableWidth: available, spacing: spacing)
                     revealSelection(using: proxy)
                 }
                 .onChange(of: available) { _, width in
-                    zoom.configure(availableWidth: width, spacing: spacing, animation: theme.gridZoomSpring)
+                    zoom.configure(availableWidth: width, spacing: spacing)
                 }
                 .onChange(of: model.catalog.selectionID) { _, _ in
                     revealSelection(using: proxy)
@@ -218,22 +145,16 @@ struct GridBrowserView: View {
     }
 }
 
-/// 网格内容。`width` 是唯一参与动画的值：捏合时直接改它，加减号和松手时把它放进
-/// `withAnimation`，SwiftUI 会逐帧插值并重新布局，得到连续的缩放而不是一格一格跳。
-private struct ZoomGridContent: View, Animatable {
+/// 网格内容。`width` 是当前格子宽度，列数由它和可用宽度推出来。
+private struct ZoomGridContent: View {
     @Bindable var model: BrowserModel
-    /// 由外层算好再传进来：动画逐帧重排时不必每帧重新过滤整个目录。
+    /// 由外层算好再传进来，避免每次重排都重新过滤整个目录。
     let files: [ImageFile]
-    var width: Double
+    let width: Double
     let availableWidth: Double
     let spacing: Double
     let margin: Double
     let makeMenu: (ImageFile) -> NSMenu
-
-    var animatableData: Double {
-        get { width }
-        set { width = newValue }
-    }
 
     var body: some View {
         let columns = GridZoom.columnCount(tileWidth: width, availableWidth: availableWidth, spacing: spacing)

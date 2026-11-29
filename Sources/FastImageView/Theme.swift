@@ -56,8 +56,6 @@ struct AppTheme {
     // MARK: 动效（视图统一引用，不写字面量时长）
     let animationFast = Animation.easeOut(duration: 0.15)
     let animationMedium = Animation.easeOut(duration: 0.2)
-    /// 网格缩放：捏合松手停靠与加减号共用。响应快、几乎不过冲，接近系统照片的缩放手感。
-    let gridZoomSpring = Animation.spring(response: 0.32, dampingFraction: 0.86)
 
     // MARK: 缩略图卡片
     /// 常驻 hairline 内描边，白色/浅色图片在背景上也有边界。

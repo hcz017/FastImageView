@@ -13,7 +13,7 @@ struct ContentView: View {
     @State private var dropTargeted = false
     @State private var panOrigin: ImagePan?
     @State private var comparePanOrigin: ImagePan?
-    /// 网格缩放的唯一状态来源，捏合与工具栏加减号都改它。
+    /// 网格缩放的唯一状态来源，工具栏加减号改它。
     @State private var gridZoom = GridZoomController()
     @State private var pendingSearchFocus = false
     @State private var formatMenuPresented = false
@@ -1797,8 +1797,8 @@ private struct EventMonitor: NSViewRepresentable {
                 model.applyCompareMagnification(event.magnification, screenLongEdge: screenLongEdge())
                 return nil
             case .grid:
-                gridZoom?.applyMagnification(event)
-                return nil
+                // 网格不支持双指缩放，事件交给系统默认处理。
+                return event
             case .noFolder:
                 return event
             }
