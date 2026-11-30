@@ -96,6 +96,7 @@ struct ContentView: View {
                 ToolbarItemGroup(placement: .primaryAction) {
                     compareButton
                     if model.catalog.selectedFile != nil {
+                        shareButton
                         trashButton
                     }
                 }
@@ -113,6 +114,7 @@ struct ContentView: View {
                 ToolbarGroupBreak()
                 ToolbarItemGroup(placement: .primaryAction) {
                     captureInfoButton
+                    shareButton
                     trashButton
                 }
             }
@@ -141,6 +143,9 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .copyPathsRequested)) { _ in
             copySelectionPaths()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .shareRequested)) { _ in
+            shareCurrent()
         }
         .onReceive(NotificationCenter.default.publisher(for: .focusSearchRequested)) { _ in
             focusSearch()
@@ -415,6 +420,16 @@ struct ContentView: View {
                 model.setFit(fit, screenLongEdge: screenLongEdge())
             }
         )
+    }
+
+    private var shareButton: some View {
+        Button {
+            shareCurrent()
+        } label: {
+            Image(systemName: "square.and.arrow.up")
+        }
+        .help("分享 (⌘⇧S)")
+        .accessibilityLabel("分享")
     }
 
     private var trashButton: some View {
@@ -759,6 +774,9 @@ struct ContentView: View {
         target.onCopyPath = {
             Clipboard.copyPaths(copy.paths)
         }
+        target.onShare = {
+            Sharing.present(urls: copy.urls)
+        }
         target.onTrash = {
             toasts.deleteSelection(in: model)
         }
@@ -781,6 +799,7 @@ struct ContentView: View {
         addContextItem(menu, title: copy.filenames.count > 1 ? "拷贝 \(copy.filenames.count) 个文件名" : "拷贝文件名", action: #selector(ContextMenuTarget.copyNameAction(_:)), target: target)
         addContextItem(menu, title: copy.urls.count > 1 ? "拷贝 \(copy.urls.count) 张图片" : "拷贝图片", action: #selector(ContextMenuTarget.copyImageAction(_:)), target: target)
         addContextItem(menu, title: copy.paths.count > 1 ? "拷贝 \(copy.paths.count) 个路径" : "拷贝路径", action: #selector(ContextMenuTarget.copyPathAction(_:)), target: target)
+        addContextItem(menu, title: copy.urls.count > 1 ? "分享 \(copy.urls.count) 张…" : "分享…", action: #selector(ContextMenuTarget.shareAction(_:)), target: target)
         addRatingSubmenu(to: menu, target: target, targets: model.catalog.deletionTargets)
         menu.addItem(.separator())
         addContextItem(menu, title: "移到废纸篓", action: #selector(ContextMenuTarget.trashAction(_:)), target: target)
@@ -1015,6 +1034,7 @@ struct ContentView: View {
                 Button("拷贝文件名") { Clipboard.copyFilenames([file.filename]) }
                 Button("拷贝图片") { copyImages([file.url]) }
                 Button("拷贝路径") { Clipboard.copyPaths([file.url.path]) }
+                Button("分享…") { Sharing.present(urls: [file.url]) }
                 ratingContextMenu(file)
                 Divider()
                 Button("移到废纸篓", role: .destructive) {
@@ -1245,10 +1265,28 @@ struct ContentView: View {
         CopyRouting.make(clicked: file.url, orderedSelection: model.catalog.deletionTargets.map(\.url))
     }
 
-    private func copyPrimaryImage() {
+    /// ⌘C 与分享共用：优先多选，其次当前选中项。
+    private var selectionURLs: [URL] {
         let targets = model.catalog.deletionTargets
-        let urls = (targets.isEmpty ? model.catalog.selectedFile.map { [$0] } ?? [] : targets).map(\.url)
-        copyImages(urls)
+        if !targets.isEmpty { return targets.map(\.url) }
+        return model.catalog.selectedFile.map { [$0.url] } ?? []
+    }
+
+    private func shareCurrent() {
+        switch model.mode {
+        case .viewer:
+            if let file = model.catalog.selectedFile {
+                Sharing.present(urls: [file.url])
+            }
+        case .grid:
+            Sharing.present(urls: selectionURLs)
+        case .compare, .noFolder:
+            break
+        }
+    }
+
+    private func copyPrimaryImage() {
+        copyImages(selectionURLs)
     }
 
     private func copySelectionPaths() {
@@ -1639,6 +1677,7 @@ private final class ContextMenuTarget: NSObject {
     var onCopyName: (() -> Void)?
     var onCopyImage: (() -> Void)?
     var onCopyPath: (() -> Void)?
+    var onShare: (() -> Void)?
     var onTrash: (() -> Void)?
     var onRate: ((Int) -> Void)?
     var onClearRating: (() -> Void)?
@@ -1649,6 +1688,7 @@ private final class ContextMenuTarget: NSObject {
     @objc func copyNameAction(_ sender: Any?) { onCopyName?() }
     @objc func copyImageAction(_ sender: Any?) { onCopyImage?() }
     @objc func copyPathAction(_ sender: Any?) { onCopyPath?() }
+    @objc func shareAction(_ sender: Any?) { onShare?() }
     @objc func trashAction(_ sender: Any?) { onTrash?() }
     @objc func rateAction(_ sender: NSMenuItem) { onRate?(sender.tag) }
     @objc func clearRatingAction(_ sender: Any?) { onClearRating?() }

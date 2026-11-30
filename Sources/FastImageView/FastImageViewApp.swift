@@ -36,6 +36,11 @@ struct FastImageViewApp: App {
         )
     }
 
+    private var canShare: Bool {
+        guard model.mode == .grid || model.mode == .viewer else { return false }
+        return model.catalog.selectedFile != nil
+    }
+
     /// 启动 3 秒后检查一次，避免与首屏扫描、解码抢资源。
     private func runAutomaticUpdateCheck() async {
         let enabled = autoCheckUpdates
@@ -92,6 +97,13 @@ struct FastImageViewApp: App {
                     NotificationCenter.default.post(name: .copyPathsRequested, object: nil)
                 }
                 .disabled(model.catalog.selectedFile == nil)
+            }
+            CommandGroup(after: .importExport) {
+                Button("分享…") {
+                    NotificationCenter.default.post(name: .shareRequested, object: nil)
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(!canShare)
             }
             CommandGroup(after: .toolbar) {
                 Button("放大") {
@@ -235,6 +247,7 @@ extension Notification.Name {
     static let undoTrashRequested = Notification.Name("FastImageView.undoTrashRequested")
     static let copyImageRequested = Notification.Name("FastImageView.copyImageRequested")
     static let copyPathsRequested = Notification.Name("FastImageView.copyPathsRequested")
+    static let shareRequested = Notification.Name("FastImageView.shareRequested")
     static let focusSearchRequested = Notification.Name("FastImageView.focusSearchRequested")
     static let toggleCaptureInfoRequested = Notification.Name("FastImageView.toggleCaptureInfoRequested")
 }
@@ -258,6 +271,7 @@ func showShortcutsHelp() {
         ("Return", "打开大图"),
         ("Delete / ⌘⌫", "移到废纸篓"),
         ("⌘C", "拷贝图片"),
+        ("⌘⇧S", "分享"),
         ("⌘Z", "撤销移到废纸篓"),
         ("Esc", "回到网格"),
     ]
