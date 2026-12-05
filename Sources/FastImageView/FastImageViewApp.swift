@@ -105,6 +105,13 @@ struct FastImageViewApp: App {
                 .keyboardShortcut("s", modifiers: [.command, .shift])
                 .disabled(!canShare)
             }
+            // 文件菜单里原来的「关闭」组用「返回主页」替代。
+            CommandGroup(replacing: .saveItem) {
+                Button("返回主页") {
+                    model.returnHome()
+                }
+                .disabled(model.mode == .noFolder)
+            }
             CommandGroup(after: .toolbar) {
                 Button("放大") {
                     if model.mode == .compare {
@@ -225,12 +232,18 @@ private final class SingleWindowView: NSView {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var model: BrowserModel?
     private var pendingFile: URL?
+    private var didRestoreSession = false
 
     func attach(_ model: BrowserModel) {
         self.model = model
-        guard let file = pendingFile else { return }
-        pendingFile = nil
-        model.openImageFile(file, screenLongEdge: screenLongEdge())
+        if let file = pendingFile {
+            pendingFile = nil
+            didRestoreSession = true
+            model.openImageFile(file, screenLongEdge: screenLongEdge())
+        } else if !didRestoreSession {
+            didRestoreSession = true
+            model.restoreLastSession(screenLongEdge: screenLongEdge())
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -244,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 退出前把 debounce 中的磁盘索引刷出去，避免丢最后一批缓存记录。
     func applicationWillTerminate(_ notification: Notification) {
+        model?.saveSession()
         model?.flushCaches()
     }
 }

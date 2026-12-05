@@ -128,7 +128,9 @@ public final class BrowserModel {
     private let ratingStore: any RatingStoring
     /// 分级版本号。后台扫描期间若用户改过分级，回主线程后按新值重算映射。
     private var ratingsRevision = 0
-    private var pendingSelectionURL: URL?
+    private let sessionStore: any SessionStoring
+    /// 扫描完成后要定位到大图的文件；`private(set)` 便于测试断言恢复结果。
+    private(set) var pendingSelectionURL: URL?
     private var pendingSelectionURLs: [URL] = []
     /// 最近一次切换的方向（+1 向后、-1 向前），用于按浏览方向预取。
     public private(set) var browsingDirection = 1
@@ -177,7 +179,8 @@ public final class BrowserModel {
         cloudDownloader: any CloudDownloading = UbiquitousDownloader(),
         captureDateLoader: any CaptureDateLoading = ImageIOCaptureDateLoader(),
         captureDateStore: any CaptureDateStoring = MemoryCaptureDateStore(),
-        metadataCache: ImageMetadataCache = ImageMetadataCache()
+        metadataCache: ImageMetadataCache = ImageMetadataCache(),
+        sessionStore: any SessionStoring = InMemorySessionStore()
     ) {
         self.scanner = scanner
         self.deletion = deletion
@@ -191,6 +194,7 @@ public final class BrowserModel {
         self.captureDateLoader = captureDateLoader
         self.captureDateStore = captureDateStore
         self.metadataCache = metadataCache
+        self.sessionStore = sessionStore
         self.ratings = ratingStore.load()
         let savedSort = ImageSort(defaults: recentDefaults)
         if savedSort != .filename {
@@ -220,7 +224,8 @@ public final class BrowserModel {
             folderWatch: DispatchFolderWatch(),
             ratingStore: UserDefaultsRatingStore(defaults: defaults),
             captureDateStore: CaptureDateDiskStore.live() ?? MemoryCaptureDateStore(),
-            metadataCache: metadata
+            metadataCache: metadata,
+            sessionStore: UserDefaultsSessionStore(defaults: defaults)
         )
     }
 
@@ -341,6 +346,7 @@ public final class BrowserModel {
         mode = .compare
         refreshCompareImages()
         loadCompareSourceSizes(pending)
+        saveSession()
         return true
     }
 
@@ -369,7 +375,8 @@ public final class BrowserModel {
     }
 
     public func closeCompare() {
-        if mode == .compare { mode = .grid }
+        let wasComparing = mode == .compare
+        if wasComparing { mode = .grid }
         compareReturn = nil
         compareFiles = []
         compareSourceSizes = [:]
@@ -377,6 +384,7 @@ public final class BrowserModel {
         comparePan = .zero
         compareLayouts = [:]
         startThumbnailWarm()
+        if wasComparing { saveSession() }
     }
 
     public func openViewerFromCompare(url: URL, screenLongEdge: Int) {
@@ -414,6 +422,7 @@ public final class BrowserModel {
         resetViewerSource()
         mode = .compare
         refreshCompareImages()
+        saveSession()
         return true
     }
 
@@ -868,11 +877,87 @@ public final class BrowserModel {
         }
     }
 
+    // MARK: 会话恢复
+
+    /// 当前状态对应的可恢复会话；没有打开文件夹时为 `nil`。
+    public var currentSession: BrowserSession? {
+        guard let folder = folderURL ?? pendingFolderURL else { return nil }
+        let viewer = mode == .viewer ? catalog.selectedFile?.url : nil
+        return BrowserSession(folder: folder, viewer: viewer)
+    }
+
+    /// 把当前文件夹/大图状态写入存储，供下次启动恢复。
+    public func saveSession() {
+        if let currentSession {
+            sessionStore.save(currentSession)
+        } else {
+            sessionStore.clear()
+        }
+    }
+
+    /// 启动时恢复上次退出的文件夹；上次在大图则直接恢复到那张图。
+    /// 文件夹已不存在时清掉记录，留在空状态。
+    public func restoreLastSession(screenLongEdge: Int) {
+        guard folderURL == nil, mode == .noFolder else { return }
+        guard let session = sessionStore.load() else { return }
+        let folder = URL(fileURLWithPath: session.folderPath, isDirectory: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            sessionStore.clear()
+            return
+        }
+        open(
+            folder: folder,
+            selecting: session.viewerPath.map { URL(fileURLWithPath: $0) },
+            screenLongEdge: screenLongEdge
+        )
+    }
+
+    /// 关闭当前文件夹，回到最近打开的文件夹列表（首页）。
+    public func returnHome() {
+        guard mode != .noFolder || folderURL != nil || pendingFolderURL != nil else { return }
+        generation += 1
+        isScanning = false
+        pendingFolderURL = nil
+        pendingSelectionURL = nil
+        pendingSelectionURLs = []
+        folderRefreshTask?.cancel()
+        folderRefreshTask = nil
+        folderWatch.stop()
+        previews.reset()
+        resetCloudDownloads()
+        resetCaptureDates()
+        thumbnailWarmTask?.cancel()
+        thumbnailWarmTask = nil
+        undoStack.removeAll()
+        catalog.replaceFiles([])
+        fileIdentity = [:]
+        folderURL = nil
+        mode = .noFolder
+        browsingDirection = 1
+        zoom = .fit
+        pan = .zero
+        viewerLayout = nil
+        resetViewerSource()
+        compareReturn = nil
+        compareFiles = []
+        compareSourceSizes = [:]
+        compareZoom = .fit
+        comparePan = .zero
+        compareLayouts = [:]
+        openError = nil
+        statusMessage = nil
+        saveSession()
+    }
+
     func beginOpening(folder: URL, selecting file: URL? = nil, selectingMany: [URL] = [], screenLongEdge: Int? = nil) -> Int {
         if let screenLongEdge { self.screenLongEdge = screenLongEdge }
         pendingFolderURL = folder
         pendingSelectionURL = file
         pendingSelectionURLs = selectingMany
+        // 选好文件夹就记下来，扫描中退出也能回到这里。
+        sessionStore.save(BrowserSession(folder: folder, viewer: file))
         return beginOpen()
     }
 
@@ -944,6 +1029,7 @@ public final class BrowserModel {
             scheduleCaptureDateLoad()
             startThumbnailWarm()
             rememberListing(FolderScan(files: files, identityByName: fileIdentity), for: folderURL)
+            saveSession()
         }
     }
 
@@ -974,6 +1060,7 @@ public final class BrowserModel {
             if mode == .viewer {
                 if catalog.selectedFile == nil {
                     mode = .grid
+                    saveSession()
                 } else {
                     refreshViewer()
                 }
@@ -1010,8 +1097,12 @@ public final class BrowserModel {
             previews.cancel(url: url)
         }
         if mode == .viewer {
-            if catalog.selectedFile == nil { mode = .grid }
-            else { refreshViewer() }
+            if catalog.selectedFile == nil {
+                mode = .grid
+                saveSession()
+            } else {
+                refreshViewer()
+            }
         } else if mode == .compare {
             refreshCompare()
         }
@@ -1268,11 +1359,13 @@ public final class BrowserModel {
     }
 
     public func closeViewer() {
-        if mode == .viewer { mode = .grid }
+        let wasViewing = mode == .viewer
+        if wasViewing { mode = .grid }
         compareReturn = nil
         resetViewerSource()
         // 进入大图时丢弃了排队的缩略图，回到网格后重新补上（已缓存的会直接跳过）。
         startThumbnailWarm()
+        if wasViewing { saveSession() }
     }
 
     public func setFit(_ fit: ViewerFit, screenLongEdge: Int) {
@@ -1651,6 +1744,7 @@ public final class BrowserModel {
         if mode == .viewer && catalog.selectedFile == nil {
             compareReturn = nil
             mode = .grid
+            saveSession()
         } else if mode == .compare {
             refreshCompare()
         }
@@ -1674,6 +1768,7 @@ public final class BrowserModel {
             prefetchPixelSize: prefetchPixels,
             maxPixelSize: pixels
         )
+        saveSession()
     }
 
     /// 浏览方向上紧接着的几张，按由近到远。

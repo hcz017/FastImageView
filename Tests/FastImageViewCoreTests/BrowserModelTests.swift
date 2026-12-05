@@ -1194,6 +1194,140 @@ final class BrowserModelTests: XCTestCase {
         XCTAssertEqual(reversed.catalog.sort, .captureTime)
         XCTAssertEqual(reversed.catalog.sortDirection, .descending)
     }
+
+    // MARK: 会话恢复
+
+    private func sessionModel(
+        scanner: ScriptedScanner,
+        store: InMemorySessionStore,
+        files: [ImageFile] = []
+    ) -> BrowserModel {
+        BrowserModel(
+            scanner: scanner,
+            deletion: DeletionService(storage: ModelTrash(files: Set(files.map(\.url.path)))),
+            previews: RecordingPipeline(),
+            sessionStore: store
+        )
+    }
+
+    func testSaveSessionRecordsFolderViewerAndHome() {
+        let files = [file("a.jpg"), file("b.jpg")]
+        let scanner = ScriptedScanner()
+        scanner.result = .success(files)
+        let store = InMemorySessionStore()
+        let model = sessionModel(scanner: scanner, store: store, files: files)
+
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: model.beginOpen(), outcome: .success(files))
+        XCTAssertEqual(store.load(), BrowserSession(folderPath: "/pics"))
+
+        model.openViewer(screenLongEdge: 1000)
+        XCTAssertEqual(store.load()?.viewerPath, "/pics/a.jpg")
+
+        model.moveSelection(by: 1, screenLongEdge: 1000)
+        XCTAssertEqual(store.load()?.viewerPath, "/pics/b.jpg")
+
+        model.returnHome()
+        XCTAssertEqual(model.mode, .noFolder)
+        XCTAssertNil(model.folderURL)
+        XCTAssertTrue(model.catalog.files.isEmpty)
+        XCTAssertTrue(model.recentFolders.contains(URL(fileURLWithPath: "/pics")))
+        XCTAssertNil(store.load())
+
+        // 已经在首页时再调用不产生副作用。
+        model.returnHome()
+        XCTAssertEqual(model.mode, .noFolder)
+        XCTAssertNil(store.load())
+    }
+
+    func testReturnHomeClosesFolderFromViewerAndCompare() {
+        let files = [file("a.jpg"), file("b.jpg")]
+        let scanner = ScriptedScanner()
+        scanner.result = .success(files)
+        let model = sessionModel(scanner: scanner, store: InMemorySessionStore(), files: files)
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: model.beginOpen(), outcome: .success(files))
+
+        model.openViewer(screenLongEdge: 1000)
+        XCTAssertEqual(model.mode, .viewer)
+        model.returnHome()
+        XCTAssertEqual(model.mode, .noFolder)
+        XCTAssertNil(model.folderURL)
+
+        // 重新打开同一文件夹，再从对比回到首页。
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: model.beginOpen(), outcome: .success(files))
+        model.select(url: files[0].url)
+        model.select(url: files[1].url, gesture: .toggle)
+        XCTAssertTrue(model.openCompare(screenLongEdge: 1000))
+        XCTAssertEqual(model.mode, .compare)
+        model.returnHome()
+        XCTAssertEqual(model.mode, .noFolder)
+        XCTAssertNil(model.folderURL)
+    }
+
+    func testReturnHomeFromGridClosesFolder() {
+        let files = [file("a.jpg")]
+        let scanner = ScriptedScanner()
+        scanner.result = .success(files)
+        let store = InMemorySessionStore()
+        let model = sessionModel(scanner: scanner, store: store, files: files)
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: model.beginOpen(), outcome: .success(files))
+        XCTAssertEqual(model.mode, .grid)
+
+        model.returnHome()
+
+        XCTAssertEqual(model.mode, .noFolder)
+        XCTAssertNil(model.folderURL)
+        XCTAssertNil(model.openError)
+        XCTAssertTrue(model.catalog.files.isEmpty)
+        XCTAssertNil(store.load())
+    }
+
+    func testRestoreLastSessionReopensFolderAndViewer() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FastImageViewRestore-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let viewer = folder.appendingPathComponent("a.jpg")
+        let files = [
+            ImageFile(url: viewer, filename: "a.jpg", format: .jpeg, modificationDate: .distantPast, iCloudState: .notCloud)
+        ]
+        let scanner = ScriptedScanner()
+        scanner.result = .success(files)
+        let store = InMemorySessionStore(session: BrowserSession(folder: folder, viewer: viewer))
+        let model = sessionModel(scanner: scanner, store: store, files: files)
+
+        model.restoreLastSession(screenLongEdge: 1200)
+
+        XCTAssertEqual(model.pendingFolderURL, folder)
+        XCTAssertEqual(model.pendingSelectionURL, viewer)
+        XCTAssertTrue(model.isScanning)
+
+        // restore 启动的后台扫描可能晚到，用新 generation 手动收尾，结果确定。
+        let generation = model.beginOpening(folder: folder, selecting: viewer, screenLongEdge: 1200)
+        model.acceptScan(generation: generation, outcome: .success(files))
+
+        XCTAssertEqual(model.folderURL, folder)
+        XCTAssertEqual(model.mode, .viewer)
+        XCTAssertEqual(model.catalog.selectedFile?.url, viewer)
+        XCTAssertEqual(store.load()?.viewerPath, viewer.standardizedFileURL.path)
+    }
+
+    func testRestoreLastSessionClearsMissingFolder() {
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FastImageViewMissing-\(UUID().uuidString)", isDirectory: true)
+        let store = InMemorySessionStore(session: BrowserSession(folderPath: missing.path))
+        let model = sessionModel(scanner: ScriptedScanner(), store: store)
+
+        model.restoreLastSession(screenLongEdge: 1000)
+
+        XCTAssertNil(model.pendingFolderURL)
+        XCTAssertNil(store.load())
+        XCTAssertEqual(model.mode, .noFolder)
+    }
 }
 
 private struct FixedCaptureDates: CaptureDateLoading {
