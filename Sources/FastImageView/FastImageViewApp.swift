@@ -241,6 +241,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingFile = file
         }
     }
+
+    /// 退出前把 debounce 中的磁盘索引刷出去，避免丢最后一批缓存记录。
+    func applicationWillTerminate(_ notification: Notification) {
+        model?.flushCaches()
+    }
 }
 
 extension Notification.Name {

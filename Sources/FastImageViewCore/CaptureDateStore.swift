@@ -49,6 +49,12 @@ public struct CaptureDateIndex: Equatable, Codable, Sendable {
 public protocol CaptureDateStoring: Sendable {
     func knowledge(path: String, modified: Date) -> CaptureDateKnowledge
     func remember(_ facts: [CaptureDateFact])
+    /// 退出前把待写的索引刷出去。内存实现无需处理。
+    func flush()
+}
+
+public extension CaptureDateStoring {
+    func flush() {}
 }
 
 public final class MemoryCaptureDateStore: CaptureDateStoring, @unchecked Sendable {
@@ -76,11 +82,23 @@ public final class MemoryCaptureDateStore: CaptureDateStoring, @unchecked Sendab
 /// 拍摄时间缓存。修改时间变了就视为未读，避免继续使用过期的 EXIF。
 public final class CaptureDateDiskStore: CaptureDateStoring, @unchecked Sendable {
     private let lock = NSLock()
+    /// 串行化索引文件落盘，后生成的快照不会被旧快照覆盖。
+    private let persistLock = NSLock()
     private var index: CaptureDateIndex
     private let fileURL: URL
+    private let policy: ThumbnailPersistPolicy
+    private let scheduler: any ThumbnailFlushScheduling
+    private var pendingWrites = 0
+    private var immediateFlushScheduled = false
 
-    public init(directory: URL) throws {
+    public init(
+        directory: URL,
+        policy: ThumbnailPersistPolicy = ThumbnailPersistPolicy(),
+        scheduler: any ThumbnailFlushScheduling = DispatchThumbnailFlushScheduler()
+    ) throws {
         fileURL = directory.appendingPathComponent("CaptureDates.json")
+        self.policy = policy
+        self.scheduler = scheduler
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: fileURL),
            let loaded = try? JSONDecoder().decode(CaptureDateIndex.self, from: data) {
@@ -88,6 +106,11 @@ public final class CaptureDateDiskStore: CaptureDateStoring, @unchecked Sendable
         } else {
             index = CaptureDateIndex()
         }
+    }
+
+    deinit {
+        scheduler.cancel()
+        flush()
     }
 
     public static func liveDirectory() -> URL {
@@ -109,11 +132,70 @@ public final class CaptureDateDiskStore: CaptureDateStoring, @unchecked Sendable
     public func remember(_ facts: [CaptureDateFact]) {
         guard !facts.isEmpty else { return }
         lock.lock()
-        defer { lock.unlock() }
         for fact in facts {
             index.remember(path: fact.path, modified: fact.modified, capturedAt: fact.capturedAt)
         }
-        guard let data = try? JSONEncoder().encode(index) else { return }
+        pendingWrites += 1
+        let force = policy.shouldFlushNow(pendingWrites: pendingWrites)
+        lock.unlock()
+        scheduleFlush(force: force)
+    }
+
+    /// 立即把当前索引写盘。退出前和测试里直接调用。
+    public func flush() {
+        scheduler.cancel()
+        persistLock.lock()
+        lock.lock()
+        let snapshot = index
+        let dirty = pendingWrites > 0
+        pendingWrites = 0
+        immediateFlushScheduled = false
+        lock.unlock()
+        if dirty {
+            persist(snapshot)
+        }
+        persistLock.unlock()
+        if dirty {
+            scheduleFlush(force: false)
+        }
+    }
+
+    private func scheduleFlush(force: Bool) {
+        lock.lock()
+        guard pendingWrites > 0 else {
+            lock.unlock()
+            return
+        }
+        if force {
+            guard !immediateFlushScheduled else {
+                lock.unlock()
+                return
+            }
+            immediateFlushScheduled = true
+            lock.unlock()
+            schedule(after: 0)
+        } else {
+            immediateFlushScheduled = false
+            lock.unlock()
+            schedule(after: policy.idleFlushInterval)
+        }
+    }
+
+    private func schedule(after seconds: TimeInterval) {
+        scheduler.schedule(after: seconds) { [weak self] in
+            self?.performScheduledFlush()
+        }
+    }
+
+    private func performScheduledFlush() {
+        lock.lock()
+        immediateFlushScheduled = false
+        lock.unlock()
+        flush()
+    }
+
+    private func persist(_ snapshot: CaptureDateIndex) {
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
         try? data.write(to: fileURL, options: .atomic)
     }
 }

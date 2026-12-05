@@ -6,6 +6,7 @@ final class PreviewSizingTests: XCTestCase {
     func testThumbnailAndFitSizes() {
         XCTAssertEqual(PreviewMaxPixel.thumbnail, 400)
         XCTAssertEqual(PreviewMaxPixel.viewer(fit: .fit, screenLongEdge: 1800, isRaw: true), 1800)
+        XCTAssertEqual(PreviewMaxPixel.viewer(fit: .fit, screenLongEdge: 5120, isRaw: true), PreviewMaxPixel.fitCap)
         XCTAssertEqual(PreviewMaxPixel.viewer(fit: .actual, screenLongEdge: 1800, isRaw: true), 16384)
         XCTAssertEqual(ImageIOThumbnailOptions.imageIndex, 0)
     }

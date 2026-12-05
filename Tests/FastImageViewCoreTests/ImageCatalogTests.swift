@@ -233,4 +233,42 @@ final class ImageCatalogTests: XCTestCase {
         XCTAssertEqual(catalog.files.map(\.filename), ["IMG_2.jpg", "IMG_10.jpg"])
         XCTAssertEqual(catalog.selectionID, two.url)
     }
+
+    func testMergeCaptureDatesCanDeferReorderUntilBatchFinishes() {
+        var catalog = ImageCatalog()
+        let early = file("b.jpg", format: .jpeg)
+        let late = file("a.jpg", format: .jpeg)
+        catalog.files = [early, late]
+        catalog.setSort(.captureTime)
+        catalog.mergeCaptureDates([early.url: Date(timeIntervalSince1970: 10)], reorder: false)
+        XCTAssertEqual(catalog.files.map(\.filename), ["a.jpg", "b.jpg"])
+        catalog.mergeCaptureDates([late.url: Date(timeIntervalSince1970: 20)], reorder: false)
+        catalog.reorderByCaptureTimeIfNeeded()
+        XCTAssertEqual(catalog.files.map(\.filename), ["b.jpg", "a.jpg"])
+    }
+
+    func testIndexAndNeighborUseTheVisibleFilteredOrder() {
+        var catalog = ImageCatalog()
+        let a = file("a.jpg", format: .jpeg)
+        let b = file("b.nef", format: .nef)
+        let c = file("c.jpg", format: .jpeg)
+        catalog.files = [a, b, c]
+        catalog.selectedFormats = [.jpeg]
+        XCTAssertEqual(catalog.index(of: c.url), 1)
+        XCTAssertNil(catalog.index(of: b.url))
+        XCTAssertEqual(catalog.neighbor(of: a.url, offset: 1)?.filename, "c.jpg")
+        XCTAssertNil(catalog.neighbor(of: c.url, offset: 1))
+    }
+
+    func testReplaceFilesAppliesRatingsWhileClearingFilters() {
+        var catalog = ImageCatalog()
+        let a = file("a.jpg", format: .jpeg)
+        let b = file("b.jpg", format: .jpeg)
+        catalog.selectedRatings = [5]
+        catalog.replaceFiles([a, b], ratings: [b.url: 5])
+        XCTAssertEqual(catalog.ratings, [b.url: 5])
+        XCTAssertTrue(catalog.selectedRatings.isEmpty)
+        XCTAssertEqual(catalog.filtered.map(\.filename), ["a.jpg", "b.jpg"])
+        XCTAssertEqual(catalog.selectionID, a.url)
+    }
 }

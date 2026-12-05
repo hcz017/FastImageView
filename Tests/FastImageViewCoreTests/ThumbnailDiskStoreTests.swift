@@ -80,6 +80,7 @@ final class ThumbnailDiskStoreTests: XCTestCase {
         let modified = Date(timeIntervalSince1970: 1_700_000_000)
         let store = try ThumbnailDiskStore(directory: directory)
         store.store(path: "/pics/a.jpg", maxPixelSize: 400, modified: modified, image: solidImage(width: 12, height: 8))
+        store.flush()
 
         let reopened = try ThumbnailDiskStore(directory: directory)
         let image = try XCTUnwrap(reopened.image(path: "/pics/a.jpg", maxPixelSize: 400, modified: modified))
@@ -113,7 +114,8 @@ final class ThumbnailDiskStoreTests: XCTestCase {
         probeStore.store(path: "/pics/c.jpg", maxPixelSize: 400, modified: modified, image: solidImage(width: 8, height: 8))
         let aBytes = try fileBytes(directory: directory, path: "/pics/a.jpg", maxPixelSize: 400, modified: modified)
         let cBytes = try fileBytes(directory: probe, path: "/pics/c.jpg", maxPixelSize: 400, modified: modified)
-        let second = try ThumbnailDiskStore(directory: directory, byteLimit: aBytes + cBytes)
+        // 淘汰到九成上限：上限略放宽，保证只淘汰最旧的 b。
+        let second = try ThumbnailDiskStore(directory: directory, byteLimit: (aBytes + cBytes) * 10 / 9 + 1)
         second.store(path: "/pics/c.jpg", maxPixelSize: 400, modified: modified, image: solidImage(width: 8, height: 8))
 
         XCTAssertNotNil(second.image(path: "/pics/a.jpg", maxPixelSize: 400, modified: modified))
@@ -181,6 +183,115 @@ final class ThumbnailDiskStoreTests: XCTestCase {
         try await waitUntil { await pipeline.cachedThumbnail(file: file) != nil }
         await pipeline.cancel(url: picture)
         XCTAssertNil(store.image(path: picture.path, maxPixelSize: PreviewMaxPixel.thumbnail, modified: modified))
+    }
+
+    func testStoresCoalesceIntoASingleFlush() throws {
+        let directory = try makeDirectory()
+        let scheduler = ManualFlushScheduler()
+        let store = try ThumbnailDiskStore(directory: directory, scheduler: scheduler)
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        for index in 0..<5 {
+            store.store(
+                path: "/pics/\(index).jpg",
+                maxPixelSize: 400,
+                modified: modified,
+                image: solidImage(width: 8, height: 8)
+            )
+        }
+        XCTAssertEqual(scheduler.pendingCount, 1)
+        XCTAssertEqual(scheduler.scheduledDelays, Array(repeating: 1.0, count: 5))
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent("index.json").path),
+            "debounce 期间不应同步写索引"
+        )
+
+        XCTAssertTrue(scheduler.runPending())
+        let reopened = try ThumbnailDiskStore(directory: directory)
+        for index in 0..<5 {
+            XCTAssertNotNil(
+                reopened.image(path: "/pics/\(index).jpg", maxPixelSize: 400, modified: modified)
+            )
+        }
+    }
+
+    func testReachingThePendingLimitSchedulesAnImmediateFlush() throws {
+        let directory = try makeDirectory()
+        let scheduler = ManualFlushScheduler()
+        let store = try ThumbnailDiskStore(
+            directory: directory,
+            policy: ThumbnailPersistPolicy(maxPendingWrites: 4, idleFlushInterval: 10),
+            scheduler: scheduler
+        )
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        for index in 0..<4 {
+            store.store(
+                path: "/pics/\(index).jpg",
+                maxPixelSize: 400,
+                modified: modified,
+                image: solidImage(width: 8, height: 8)
+            )
+        }
+        XCTAssertEqual(scheduler.scheduledDelays.last, 0)
+    }
+
+    func testImageHitOnlyMarksAccessAndDefersTheIndexWrite() throws {
+        let directory = try makeDirectory()
+        let scheduler = ManualFlushScheduler()
+        let store = try ThumbnailDiskStore(directory: directory, scheduler: scheduler)
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        store.store(path: "/pics/a.jpg", maxPixelSize: 400, modified: modified, image: solidImage(width: 8, height: 8))
+        store.flush()
+        let indexURL = directory.appendingPathComponent("index.json")
+        let before = try Data(contentsOf: indexURL)
+
+        for _ in 0..<32 {
+            XCTAssertNotNil(store.image(path: "/pics/a.jpg", maxPixelSize: 400, modified: modified))
+        }
+        XCTAssertEqual(try Data(contentsOf: indexURL), before, "命中不应在解码线程同步写索引")
+        XCTAssertEqual(scheduler.pendingCount, 1)
+
+        scheduler.runPending()
+        XCTAssertNotEqual(try Data(contentsOf: indexURL), before)
+    }
+
+    func testBatchEvictionStopsAtNinetyPercentOfTheCap() {
+        var index = ThumbnailDiskIndex(byteLimit: 1_000)
+        for offset in 0..<10 {
+            _ = index.remember(
+                key: "k\(offset)",
+                fileName: "k\(offset).jpg",
+                bytes: 100,
+                sourcePath: "/pics/\(offset).jpg",
+                at: date(TimeInterval(offset))
+            )
+        }
+        let doomed = index.remember(key: "new", fileName: "new.jpg", bytes: 100, sourcePath: "/pics/new.jpg", at: date(100))
+        XCTAssertEqual(doomed, ["k0.jpg", "k1.jpg"])
+        XCTAssertEqual(index.totalBytes, 900)
+        XCTAssertNotNil(index.records["new"])
+    }
+
+    func testIndexAccessFromAnotherThreadDoesNotDeadlock() throws {
+        let directory = try makeDirectory()
+        let store = try ThumbnailDiskStore(directory: directory, byteLimit: 50_000_000)
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        let done = expectation(description: "后台写入完成")
+        DispatchQueue.global().async {
+            for index in 0..<20 {
+                store.store(
+                    path: "/pics/\(index).jpg",
+                    maxPixelSize: 400,
+                    modified: modified,
+                    image: self.solidImage(width: 8, height: 8)
+                )
+            }
+            done.fulfill()
+        }
+        for index in 0..<50 {
+            _ = store.image(path: "/pics/\(index % 20).jpg", maxPixelSize: 400, modified: modified)
+        }
+        wait(for: [done], timeout: 5)
+        store.flush()
     }
 
     private func date(_ seconds: TimeInterval) -> Date {

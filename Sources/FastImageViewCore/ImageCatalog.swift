@@ -7,13 +7,25 @@ public enum SelectionGesture: Equatable, Sendable {
 }
 
 public struct ImageCatalog: Equatable, Sendable {
-    public var files: [ImageFile]
-    public var keyword: String
-    public var selectedFormats: Set<ImageFormat>
+    public var files: [ImageFile] {
+        didSet { rebuildFilterIfNeeded() }
+    }
+    public var keyword: String {
+        didSet { rebuildFilterIfNeeded() }
+    }
+    public var selectedFormats: Set<ImageFormat> {
+        didSet { rebuildFilterIfNeeded() }
+    }
     /// 文件 URL → 分级（1...5），由 BrowserModel 同步。
-    public var ratings: [URL: Int]
-    public var selectedRatings: Set<Int>
-    public var includesUnrated: Bool
+    public var ratings: [URL: Int] {
+        didSet { rebuildFilterIfNeeded() }
+    }
+    public var selectedRatings: Set<Int> {
+        didSet { rebuildFilterIfNeeded() }
+    }
+    public var includesUnrated: Bool {
+        didSet { rebuildFilterIfNeeded() }
+    }
     public var selectionID: URL?
     public var selectionIDs: Set<URL>
     public var selectionAnchor: URL?
@@ -21,6 +33,13 @@ public struct ImageCatalog: Equatable, Sendable {
     public private(set) var sortDirection: ImageSortDirection
     /// 已读到的拍摄时间。没有条目表示还没读到，或这张图没有拍摄时间。
     public var captureDates: [URL: Date]
+
+    /// 当前筛选结果。随输入变化重建，避免每次访问都重新过滤整个目录。
+    public private(set) var filtered: [ImageFile]
+    /// 可见文件 URL → 在 `filtered` 中的下标。
+    private var indexByURL: [URL: Int]
+    /// 批量修改筛选输入时，暂缓重建，最后统一刷新一次。
+    private var isBatchUpdating = false
 
     public init() {
         files = []
@@ -35,6 +54,9 @@ public struct ImageCatalog: Equatable, Sendable {
         sort = .filename
         sortDirection = .ascending
         captureDates = [:]
+        filtered = []
+        indexByURL = [:]
+        rebuildFilter()
     }
 
     public mutating func setSort(_ sort: ImageSort) {
@@ -50,34 +72,28 @@ public struct ImageCatalog: Equatable, Sendable {
     }
 
     public mutating func mergeCaptureDates(_ dates: [URL: Date]) {
+        mergeCaptureDates(dates, reorder: true)
+    }
+
+    /// - Parameter reorder: 分批回写时可传 `false`，由调用方在合适时机统一重排。
+    public mutating func mergeCaptureDates(_ dates: [URL: Date], reorder: Bool) {
         var changed = false
         for (url, date) in dates where captureDates[url] != date {
             captureDates[url] = date
             changed = true
         }
-        if changed, sort == .captureTime {
-            reorder()
+        if changed, reorder, sort == .captureTime {
+            self.reorder()
         }
+    }
+
+    public mutating func reorderByCaptureTimeIfNeeded() {
+        guard sort == .captureTime else { return }
+        reorder()
     }
 
     public mutating func clearCaptureDates() {
         captureDates = [:]
-    }
-
-    public var filtered: [ImageFile] {
-        files.filter { file in
-            let keywordOK = keyword.isEmpty || file.filename.localizedCaseInsensitiveContains(keyword)
-            let formatOK = selectedFormats.isEmpty || selectedFormats.contains(file.format)
-            let ratingOK: Bool
-            if selectedRatings.isEmpty && !includesUnrated {
-                ratingOK = true
-            } else {
-                let level = ratings[file.url]
-                ratingOK = (level.map(selectedRatings.contains) ?? false)
-                    || (includesUnrated && level == nil)
-            }
-            return keywordOK && formatOK && ratingOK
-        }
     }
 
     public var hasRatingFilter: Bool {
@@ -90,8 +106,8 @@ public struct ImageCatalog: Equatable, Sendable {
     }
 
     public var selectedFile: ImageFile? {
-        guard let selectionID else { return nil }
-        return filtered.first { $0.url == selectionID }
+        guard let selectionID, let index = indexByURL[selectionID] else { return nil }
+        return filtered[index]
     }
 
     public var deletionTargets: [ImageFile] {
@@ -111,19 +127,41 @@ public struct ImageCatalog: Equatable, Sendable {
         return Array(filtered.filter { ids.contains($0.url) }.prefix(max(0, limit)))
     }
 
+    // MARK: 可见项索引
+
+    public func index(of url: URL) -> Int? {
+        indexByURL[url]
+    }
+
+    /// 当前可见序列中相对 `url` 偏移 `offset` 的文件；越界返回 nil。
+    public func neighbor(of url: URL, offset: Int) -> ImageFile? {
+        guard let index = indexByURL[url] else { return nil }
+        let target = index + offset
+        guard filtered.indices.contains(target) else { return nil }
+        return filtered[target]
+    }
+
+    public var visibleCount: Int { filtered.count }
+
     /// 只移动当前图，保留多选集合，供对比模式单击进入单图。
     public mutating func focus(url: URL) {
         selectionID = url
     }
 
-    public mutating func refresh(with files: [ImageFile], renamedSelection: URL? = nil) {
+    /// - Parameter alreadySorted: `files` 已按文件名升序（扫描器直接产出），可省掉一次重排。
+    public mutating func refresh(with files: [ImageFile], renamedSelection: URL? = nil, alreadySorted: Bool = false) {
         let previousID = selectionID
         let previousIDs = selectionIDs
         let previousAnchor = selectionAnchor
         let previousItems = filtered
         let previousIndex = previousID.flatMap { id in previousItems.firstIndex { $0.url == id } }
+        isBatchUpdating = true
         self.files = files
-        reorder()
+        if !alreadySorted || sort != .filename || sortDirection != .ascending {
+            reorder()
+        }
+        isBatchUpdating = false
+        rebuildFilter()
         let surviving = Set(files.map(\.url))
         if let previousID, surviving.contains(previousID) {
             selectionID = previousID
@@ -161,26 +199,39 @@ public struct ImageCatalog: Equatable, Sendable {
         }
     }
 
-    public mutating func replaceFiles(_ files: [ImageFile]) {
+    /// - Parameter alreadySorted: `files` 已按文件名升序（扫描器直接产出），可省掉一次重排。
+    public mutating func replaceFiles(
+        _ files: [ImageFile],
+        ratings: [URL: Int]? = nil,
+        alreadySorted: Bool = false
+    ) {
+        isBatchUpdating = true
         self.files = files
-        reorder()
+        if !alreadySorted || sort != .filename || sortDirection != .ascending {
+            reorder()
+        }
+        if let ratings {
+            self.ratings = ratings
+        }
         keyword = ""
         selectedFormats = []
         selectedRatings = []
         includesUnrated = false
-        selectionID = self.files.first?.url
+        isBatchUpdating = false
+        rebuildFilter()
+        selectionID = filtered.first?.url
         selectionIDs = selectionID.map { [$0] } ?? []
         selectionAnchor = selectionID
     }
 
     public mutating func clampSelection() {
-        let visible = Set(filtered.map(\.url))
-        if !selectionIDs.isEmpty {
-            selectionIDs.formIntersection(visible)
-        }
-        if let selectionID, visible.contains(selectionID) { return }
-        if let next = filtered.first(where: { selectionIDs.contains($0.url) })?.url ?? filtered.first?.url {
-            selectionID = next
+        selectionIDs = selectionIDs.filter { indexByURL[$0] != nil }
+        if let selectionID, indexByURL[selectionID] != nil { return }
+        // 直接按索引取可见选中项里最靠前的一张，不再线性扫描 filtered。
+        if let next = selectionIDs.compactMap({ indexByURL[$0] }).min() {
+            selectionID = filtered[next].url
+        } else if let first = filtered.first?.url {
+            selectionID = first
         } else {
             selectionID = nil
             selectionIDs = []
@@ -189,8 +240,7 @@ public struct ImageCatalog: Equatable, Sendable {
     }
 
     public mutating func applySelection(url: URL, gesture: SelectionGesture) {
-        let items = filtered
-        guard items.contains(where: { $0.url == url }) else { return }
+        guard let endIndex = indexByURL[url] else { return }
         switch gesture {
         case .only:
             selectionIDs = [url]
@@ -205,7 +255,7 @@ public struct ImageCatalog: Equatable, Sendable {
                     selectionID = nil
                     selectionAnchor = nil
                 } else if !(selectionID.map(ids.contains) ?? false) {
-                    selectionID = items.last(where: { ids.contains($0.url) })?.url
+                    selectionID = filtered.last(where: { ids.contains($0.url) })?.url
                     if selectionAnchor == nil || !(selectionAnchor.map(ids.contains) ?? false) {
                         selectionAnchor = selectionID
                     }
@@ -218,12 +268,11 @@ public struct ImageCatalog: Equatable, Sendable {
             }
         case .extend:
             let anchor = selectionAnchor ?? selectionID ?? url
-            guard let start = items.firstIndex(where: { $0.url == anchor }),
-                  let end = items.firstIndex(where: { $0.url == url }) else {
+            guard let startIndex = indexByURL[anchor] else {
                 applySelection(url: url, gesture: .only)
                 return
             }
-            let slice = items[min(start, end)...max(start, end)]
+            let slice = filtered[min(startIndex, endIndex)...max(startIndex, endIndex)]
             selectionIDs = Set(slice.map(\.url))
             selectionID = url
             selectionAnchor = anchor
@@ -231,19 +280,17 @@ public struct ImageCatalog: Equatable, Sendable {
     }
 
     public mutating func moveSelection(by delta: Int) {
-        let items = filtered
-        guard let selectionID, let index = items.firstIndex(where: { $0.url == selectionID }) else { return }
+        guard let selectionID, let index = indexByURL[selectionID] else { return }
         let next = index + delta
-        guard items.indices.contains(next) else { return }
-        selectOnly(items[next].url)
+        guard filtered.indices.contains(next) else { return }
+        selectOnly(filtered[next].url)
     }
 
     public mutating func moveSelection(byRows rows: Int, columns: Int) {
-        let items = filtered
-        guard let selectionID, let index = items.firstIndex(where: { $0.url == selectionID }) else { return }
-        let next = GridLayout.rowIndex(from: index, count: items.count, columns: columns, deltaRows: rows)
+        guard let selectionID, let index = indexByURL[selectionID] else { return }
+        let next = GridLayout.rowIndex(from: index, count: filtered.count, columns: columns, deltaRows: rows)
         guard next != index else { return }
-        selectOnly(items[next].url)
+        selectOnly(filtered[next].url)
     }
 
     private mutating func selectOnly(_ url: URL) {
@@ -259,10 +306,10 @@ public struct ImageCatalog: Equatable, Sendable {
 
     @discardableResult
     public mutating func remove(urls: Set<URL>) -> [ImageFile] {
-        let items = filtered
-        let indexes = items.indices.filter { urls.contains(items[$0].url) }
+        // 可见下标记在索引里，避免为每个待删文件扫描一遍 filtered。
+        let indexes = urls.compactMap { indexByURL[$0] }.sorted()
         guard let last = indexes.last else { return [] }
-        let removed = indexes.map { items[$0] }
+        let removed = indexes.map { filtered[$0] }
         files.removeAll { urls.contains($0.url) }
         let remaining = filtered
         if remaining.isEmpty {
@@ -286,14 +333,17 @@ public struct ImageCatalog: Equatable, Sendable {
     public mutating func restore(_ incoming: [ImageFile]) {
         guard !incoming.isEmpty else { return }
         let previous = selectionID
+        isBatchUpdating = true
         files.append(contentsOf: incoming)
         reorder()
-        let visible = incoming.filter { file in filtered.contains(where: { $0.url == file.url }) }
+        isBatchUpdating = false
+        rebuildFilter()
+        let visible = incoming.filter { indexByURL[$0.url] != nil }
         if !visible.isEmpty {
             selectionIDs = Set(visible.map(\.url))
             selectionID = visible.last?.url
             selectionAnchor = visible.first?.url
-        } else if let previous, filtered.contains(where: { $0.url == previous }) {
+        } else if let previous, indexByURL[previous] != nil {
             selectionID = previous
         } else {
             selectionID = filtered.first?.url
@@ -304,5 +354,31 @@ public struct ImageCatalog: Equatable, Sendable {
 
     private mutating func reorder() {
         files = ImageOrdering.sorted(files, by: sort, direction: sortDirection, captureDates: captureDates)
+    }
+
+    private mutating func rebuildFilterIfNeeded() {
+        guard !isBatchUpdating else { return }
+        rebuildFilter()
+    }
+
+    private mutating func rebuildFilter() {
+        filtered = files.filter { file in
+            let keywordOK = keyword.isEmpty || file.filename.localizedCaseInsensitiveContains(keyword)
+            let formatOK = selectedFormats.isEmpty || selectedFormats.contains(file.format)
+            let ratingOK: Bool
+            if selectedRatings.isEmpty && !includesUnrated {
+                ratingOK = true
+            } else {
+                let level = ratings[file.url]
+                ratingOK = (level.map(selectedRatings.contains) ?? false)
+                    || (includesUnrated && level == nil)
+            }
+            return keywordOK && formatOK && ratingOK
+        }
+        indexByURL = [:]
+        indexByURL.reserveCapacity(filtered.count)
+        for (offset, file) in filtered.enumerated() {
+            indexByURL[file.url] = offset
+        }
     }
 }

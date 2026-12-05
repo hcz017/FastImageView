@@ -58,7 +58,13 @@ public enum ThumbnailPrefetch {
 
     /// 当前文件上下各 `rows` 行，不含它自己。列数不足时按 1 列算。
     public static func files(around file: ImageFile, in files: [ImageFile], columns: Int, rows: Int) -> [ImageFile] {
-        guard rows > 0, let index = files.firstIndex(where: { $0.url == file.url }) else { return [] }
+        guard let index = files.firstIndex(where: { $0.url == file.url }) else { return [] }
+        return Self.files(aroundIndex: index, in: files, columns: columns, rows: rows)
+    }
+
+    /// 已知当前下标的版本，避免每个格子 `onAppear` 都做一次 O(n) 查找。
+    public static func files(aroundIndex index: Int, in files: [ImageFile], columns: Int, rows: Int) -> [ImageFile] {
+        guard rows > 0, files.indices.contains(index) else { return [] }
         let span = max(columns, 1) * rows
         let start = max(0, index - span)
         let end = min(files.count, index + 1 + span)

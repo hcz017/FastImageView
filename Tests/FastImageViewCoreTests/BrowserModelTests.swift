@@ -3,8 +3,15 @@ import XCTest
 
 private final class ScriptedScanner: FolderScanning {
     var result: Result<[ImageFile], Error> = .success([])
+    var scanCount = 0
+    var scanDelay: TimeInterval = 0
+
     func scan(folder: URL) throws -> [ImageFile] {
-        try result.get()
+        scanCount += 1
+        if scanDelay > 0 {
+            Thread.sleep(forTimeInterval: scanDelay)
+        }
+        return try result.get()
     }
 }
 
@@ -12,11 +19,21 @@ private final class RecordingPipeline: PreviewPipeline {
     var generation = 0
     var onGenerationChange: (() -> Void)?
     var resetCount = 0
+    var beginFolderURLs: [URL] = []
+    var flushCount = 0
     var cancelled: [URL] = []
     var viewerCurrents: [URL] = []
     var viewerPixelSizes: [Int] = []
+    var viewerAheads: [[URL]] = []
+    var viewerPrefetchSizes: [Int] = []
     var thumbnailRequests: [URL] = []
+    var prefetched: [URL] = []
     func reset() { resetCount += 1 }
+    func beginFolder(url: URL) {
+        beginFolderURLs.append(url)
+        reset()
+    }
+    func flush() { flushCount += 1 }
     func cancel(url: URL) { cancelled.append(url) }
     func requestThumbnail(file: ImageFile) { thumbnailRequests.append(file.url) }
     func cancelQueuedThumbnail(url: URL) {}
@@ -24,6 +41,22 @@ private final class RecordingPipeline: PreviewPipeline {
     func showViewer(current: ImageFile, previous: ImageFile?, next: ImageFile?, maxPixelSize: Int) {
         viewerCurrents.append(current.url)
         viewerPixelSizes.append(maxPixelSize)
+    }
+    func showViewer(
+        current: ImageFile,
+        previous: ImageFile?,
+        next: ImageFile?,
+        ahead: [ImageFile],
+        prefetchPixelSize: Int,
+        maxPixelSize: Int
+    ) {
+        viewerCurrents.append(current.url)
+        viewerPixelSizes.append(maxPixelSize)
+        viewerAheads.append(ahead.map(\.url))
+        viewerPrefetchSizes.append(prefetchPixelSize)
+    }
+    func prefetchThumbnail(file: ImageFile) {
+        prefetched.append(file.url)
     }
     func cachedThumbnail(file: ImageFile) -> CGImage? { nil }
     func cachedViewerImage(file: ImageFile) -> CGImage? { nil }
@@ -137,9 +170,10 @@ final class BrowserModelTests: XCTestCase {
         model.pendingFolderURL = URL(fileURLWithPath: "/pics")
         model.acceptScan(generation: generation, outcome: .success(listed))
         pipeline.thumbnailRequests.removeAll()
+        pipeline.prefetched.removeAll()
         model.prefetchThumbnails(around: files[2], columns: 2, rows: 1)
         XCTAssertEqual(
-            pipeline.thumbnailRequests.map(\.lastPathComponent),
+            pipeline.prefetched.map(\.lastPathComponent),
             ["0.jpg", "1.jpg", "3.jpg", "4.jpg"]
         )
     }
@@ -200,6 +234,7 @@ final class BrowserModelTests: XCTestCase {
         XCTAssertEqual(model.catalog.selectedFile?.url, opened.standardizedFileURL)
         XCTAssertEqual(model.folderURL?.standardizedFileURL.path, root.standardizedFileURL.path)
         XCTAssertEqual(pipeline.resetCount, 1)
+        XCTAssertEqual(pipeline.beginFolderURLs.map(\.standardizedFileURL.path), [root.standardizedFileURL.path])
         XCTAssertEqual(pipeline.viewerCurrents.last, opened.standardizedFileURL)
     }
 
@@ -212,9 +247,9 @@ final class BrowserModelTests: XCTestCase {
         model.setKeyword("jpg")
         model.applyFolderListing(
             files,
-            identityByPath: [
-                files[0].url.path: "same",
-                files[1].url.path: "other"
+            identityByName: [
+                files[0].filename: "same",
+                files[1].filename: "other"
             ]
         )
         let renamed = ImageFile(
@@ -226,9 +261,9 @@ final class BrowserModelTests: XCTestCase {
         )
         model.applyFolderListing(
             [renamed, files[1]],
-            identityByPath: [
-                renamed.url.path: "same",
-                files[1].url.path: "other"
+            identityByName: [
+                renamed.filename: "same",
+                files[1].filename: "other"
             ]
         )
         XCTAssertEqual(model.catalog.keyword, "jpg")
@@ -256,10 +291,10 @@ final class BrowserModelTests: XCTestCase {
         model.acceptScan(generation: generation, outcome: .success(files))
         let revision = model.listingRevision
 
-        model.applyFolderListing(files, identityByPath: [:])
+        model.applyFolderListing(files, identityByName: [:])
         XCTAssertEqual(model.listingRevision, revision)
 
-        model.applyFolderListing(files + [file("c.jpg")], identityByPath: [:])
+        model.applyFolderListing(files + [file("c.jpg")], identityByName: [:])
         XCTAssertEqual(model.listingRevision, revision + 1)
     }
 
@@ -590,7 +625,7 @@ final class BrowserModelTests: XCTestCase {
         selected(model, files: files)
         XCTAssertTrue(model.openCompare(screenLongEdge: 1800))
 
-        model.applyFolderListing([files[0], files[1]], identityByPath: [:])
+        model.applyFolderListing([files[0], files[1]], identityByName: [:])
         XCTAssertEqual(model.mode, .compare)
         XCTAssertEqual(model.compareFiles.map(\.filename), ["a.jpg", "b.jpg"])
     }
@@ -722,6 +757,7 @@ final class BrowserModelTests: XCTestCase {
         model.acceptScan(generation: generation, outcome: .success([local]))
 
         XCTAssertEqual(model.catalog.sort, .filename)
+        XCTAssertFalse(loader.saw(local.url), "非拍摄时间排序不应在首屏同步读取 EXIF")
         let deadline = Date().addingTimeInterval(3)
         while !loader.saw(local.url) {
             if Date() >= deadline {
@@ -732,7 +768,24 @@ final class BrowserModelTests: XCTestCase {
         }
     }
 
-    func testCachedCaptureDatesSortWithoutReadingFiles() {
+    func testAcceptScanUsesPrecomputedRatingsWithoutTouchingFileSystem() {
+        let rated = file("a.jpg")
+        let model = BrowserModel(
+            scanner: ScriptedScanner(),
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline()
+        )
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(
+            generation: generation,
+            outcome: .success([rated]),
+            ratingsMap: [rated.url: 5]
+        )
+        XCTAssertEqual(model.catalog.ratings[rated.url], 5)
+    }
+
+    func testCachedCaptureDatesSortWithoutReadingFiles() async throws {
         let older = file("a.jpg", modified: Date(timeIntervalSince1970: 10))
         let newer = file("b.jpg", modified: Date(timeIntervalSince1970: 20))
         let store = MemoryCaptureDateStore()
@@ -753,7 +806,14 @@ final class BrowserModelTests: XCTestCase {
         model.acceptScan(generation: generation, outcome: .success([older, newer]))
         model.setSort(.captureTime)
 
-        XCTAssertEqual(model.catalog.files.map(\.filename), ["b.jpg", "a.jpg"])
+        let deadline = Date().addingTimeInterval(3)
+        while model.catalog.files.map(\.filename) != ["b.jpg", "a.jpg"] {
+            if Date() >= deadline {
+                XCTFail("缓存中的拍摄时间没有用于排序")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         XCTAssertFalse(loader.saw(older.url))
         XCTAssertFalse(loader.saw(newer.url))
     }
@@ -887,6 +947,219 @@ final class BrowserModelTests: XCTestCase {
         XCTAssertFalse(loader.saw(cloud.url))
     }
 
+    func testViewerPrefetchesAheadInBrowsingDirection() {
+        let files = (0..<8).map { file("\($0).jpg") }
+        let (model, pipeline, _) = model(files: files)
+        let generation = model.beginOpening(
+            folder: URL(fileURLWithPath: "/pics"),
+            selecting: files[4].url,
+            screenLongEdge: 1800
+        )
+        model.acceptScan(generation: generation, outcome: .success(files))
+
+        XCTAssertEqual(pipeline.viewerAheads.last, [files[5].url, files[6].url, files[7].url])
+        model.moveSelection(by: 1, screenLongEdge: 1800)
+        XCTAssertEqual(pipeline.viewerAheads.last, [files[6].url, files[7].url])
+        model.moveSelection(by: -1, screenLongEdge: 1800)
+        XCTAssertEqual(pipeline.viewerAheads.last, [files[3].url, files[2].url, files[1].url])
+        XCTAssertEqual(pipeline.viewerPrefetchSizes.last, 1800)
+    }
+
+    func testActualZoomPrefetchesNeighboursAtScreenSize() {
+        let files = (0..<4).map { file("\($0).jpg") }
+        let (model, pipeline, _) = model(files: files)
+        let generation = model.beginOpening(
+            folder: URL(fileURLWithPath: "/pics"),
+            selecting: files[0].url,
+            screenLongEdge: 5120
+        )
+        model.acceptScan(generation: generation, outcome: .success(files))
+        XCTAssertEqual(pipeline.viewerPixelSizes.last, PreviewMaxPixel.fitCap)
+        XCTAssertEqual(pipeline.viewerPrefetchSizes.last, PreviewMaxPixel.fitCap)
+
+        model.setFit(.actual, screenLongEdge: 5120)
+        XCTAssertEqual(pipeline.viewerPixelSizes.last, PreviewMaxPixel.rawActualCap)
+        XCTAssertEqual(pipeline.viewerPrefetchSizes.last, PreviewMaxPixel.fitCap)
+    }
+
+    func testOpenFolderWarmsEveryVisibleThumbnailInOrder() async throws {
+        let files = (0..<12).map { file("\($0).jpg") }
+        let (model, pipeline, _) = model(files: files)
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success(files))
+
+        let deadline = Date().addingTimeInterval(3)
+        while pipeline.prefetched.count < files.count {
+            if Date() >= deadline {
+                XCTFail("后台没有预热全部缩略图")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(pipeline.prefetched, files.map(\.url))
+    }
+
+    func testReopeningAFolderShowsTheCachedListingImmediately() async throws {
+        let files = [file("a.jpg"), file("b.jpg")]
+        let scanner = ScriptedScanner()
+        scanner.result = .success(files)
+        scanner.scanDelay = 0.3
+        let model = BrowserModel(
+            scanner: scanner,
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline()
+        )
+        let folder = URL(fileURLWithPath: "/pics")
+
+        model.open(folder: folder)
+        let deadline = Date().addingTimeInterval(3)
+        while model.isScanning {
+            if Date() >= deadline {
+                XCTFail("第一次扫描没有完成")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(model.catalog.files.count, 2)
+
+        model.open(folder: folder)
+        // 缓存列表同步铺开，不等扫描的 300ms。
+        XCTAssertEqual(model.catalog.files.map(\.filename), ["a.jpg", "b.jpg"])
+        XCTAssertFalse(model.isScanning)
+    }
+
+    func testReopeningAFolderPicksUpChangesInTheBackground() async throws {
+        let first = file("a.jpg")
+        let second = file("b.jpg")
+        let scanner = ScriptedScanner()
+        scanner.result = .success([first])
+        let model = BrowserModel(
+            scanner: scanner,
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: RecordingPipeline()
+        )
+        let folder = URL(fileURLWithPath: "/pics")
+
+        model.open(folder: folder)
+        let deadline = Date().addingTimeInterval(3)
+        while model.isScanning {
+            if Date() >= deadline {
+                XCTFail("第一次扫描没有完成")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(model.catalog.files.count, 1)
+
+        scanner.result = .success([first, second])
+        model.open(folder: folder)
+        XCTAssertEqual(model.catalog.files.count, 1, "先用缓存铺开")
+        while model.catalog.files.count < 2 {
+            if Date() >= deadline {
+                XCTFail("后台扫描结果没有合并进来")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(model.catalog.files.map(\.filename), ["a.jpg", "b.jpg"])
+    }
+
+    func testAcceptScanSwitchesFolderThroughBeginFolder() {
+        let files = [file("a.jpg")]
+        let (model, pipeline, _) = model(files: files)
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success(files))
+        XCTAssertEqual(pipeline.beginFolderURLs.map(\.path), ["/pics"])
+    }
+
+    func testAcceptScanUsesProvidedIdentityForRename() {
+        let original = file("a.jpg")
+        let (model, _, _) = model(files: [original])
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(
+            generation: generation,
+            outcome: .success([original]),
+            identityByName: [original.filename: "token"]
+        )
+        let renamed = ImageFile(
+            url: URL(fileURLWithPath: "/pics/a-renamed.jpg"),
+            filename: "a-renamed.jpg",
+            format: .jpeg,
+            modificationDate: .distantPast,
+            iCloudState: .notCloud
+        )
+        model.applyFolderListing([renamed], identityByName: [renamed.filename: "token"])
+        XCTAssertEqual(model.catalog.selectedFile?.filename, "a-renamed.jpg")
+    }
+
+    func testFolderListingAppliesBackgroundRatingsMap() {
+        let files = [file("a.jpg"), file("b.jpg")]
+        let (model, _, _) = model(files: files)
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success(files))
+
+        model.applyFolderListing(
+            files + [file("c.jpg")],
+            identityByName: [:],
+            ratingsMap: [files[0].url: 4],
+            ratingsRevision: 0
+        )
+        XCTAssertEqual(model.catalog.ratings[files[0].url], 4)
+        XCTAssertNil(model.catalog.ratings[files[1].url])
+    }
+
+    func testMovingSelectionDoesNotReadMetadataSynchronously() async throws {
+        let reader = SlowMetadataReader()
+        let cache = ImageMetadataCache(reader: reader)
+        let files = (0..<5).map { file("\($0).jpg") }
+        let scanner = ScriptedScanner()
+        scanner.result = .success(files)
+        let pipeline = RecordingPipeline()
+        let model = BrowserModel(
+            scanner: scanner,
+            deletion: DeletionService(storage: ModelTrash(files: Set(files.map(\.url.path)))),
+            previews: pipeline,
+            metadataCache: cache
+        )
+        let generation = model.beginOpen()
+        model.pendingFolderURL = URL(fileURLWithPath: "/pics")
+        model.acceptScan(generation: generation, outcome: .success(files))
+        model.openViewer(screenLongEdge: 1800)
+        for _ in 0..<4 {
+            model.moveSelection(by: 1, screenLongEdge: 1800)
+        }
+
+        XCTAssertEqual(reader.readCount, 0, "切图路径不应同步读图片头")
+
+        let deadline = Date().addingTimeInterval(3)
+        while model.viewerSourceSize == nil {
+            if Date() >= deadline {
+                XCTFail("后台没有补读图片尺寸")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(model.viewerSourceSize, ImagePixelSize(width: 6000, height: 4000))
+    }
+
+    func testFlushCachesFlushesPipelineAndCaptureDateStore() {
+        let captureDates = RecordingCaptureDateStore()
+        let pipeline = RecordingPipeline()
+        let model = BrowserModel(
+            scanner: ScriptedScanner(),
+            deletion: DeletionService(storage: ModelTrash(files: [])),
+            previews: pipeline,
+            captureDateStore: captureDates
+        )
+        model.flushCaches()
+        XCTAssertEqual(pipeline.flushCount, 1)
+        XCTAssertEqual(captureDates.flushCount, 1)
+    }
+
     func testSortPreferenceIsRemembered() {
         let suite = "FastImageView.sort.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -946,5 +1219,44 @@ private final class FlagCaptureDates: CaptureDateLoading, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return requested.contains(url)
+    }
+}
+
+private final class SlowMetadataReader: ImageMetadataReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var reads = 0
+
+    func pixelSize(url: URL) -> ImagePixelSize? {
+        Thread.sleep(forTimeInterval: 0.05)
+        lock.lock()
+        defer { lock.unlock() }
+        reads += 1
+        return ImagePixelSize(width: 6000, height: 4000)
+    }
+
+    var readCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return reads
+    }
+}
+
+private final class RecordingCaptureDateStore: CaptureDateStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var flushes = 0
+
+    func knowledge(path: String, modified: Date) -> CaptureDateKnowledge { .unknown }
+    func remember(_ facts: [CaptureDateFact]) {}
+
+    func flush() {
+        lock.lock()
+        flushes += 1
+        lock.unlock()
+    }
+
+    var flushCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return flushes
     }
 }

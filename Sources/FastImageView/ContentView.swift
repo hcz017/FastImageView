@@ -715,7 +715,7 @@ struct ContentView: View {
         if model.catalog.keyword.isEmpty && model.catalog.selectedFormats.isEmpty {
             count = "\(total) 张"
         } else {
-            count = "\(model.catalog.filtered.count)/\(total) 张"
+            count = "\(model.catalog.visibleCount)/\(total) 张"
         }
         let selected = model.catalog.deletionTargets.count
         if selected > 1 { return "已选 \(selected) · \(count)" }
@@ -1095,9 +1095,8 @@ struct ContentView: View {
     @ViewBuilder
     private func viewerNavButton(previous: Bool, file: ImageFile) -> some View {
         if viewerHovered {
-            let items = model.catalog.filtered
-            let index = items.firstIndex(where: { $0.url == file.url }) ?? 0
-            let enabled = previous ? index > 0 : index + 1 < items.count
+            let index = model.catalog.index(of: file.url) ?? 0
+            let enabled = previous ? index > 0 : index + 1 < model.catalog.visibleCount
             Button {
                 model.moveSelection(by: previous ? -1 : 1, screenLongEdge: screenLongEdge())
             } label: {
@@ -1123,10 +1122,8 @@ struct ContentView: View {
     }
 
     private func viewerIndexText(_ file: ImageFile) -> String {
-        guard let index = model.catalog.filtered.firstIndex(where: { $0.url == file.url }) else {
-            return ""
-        }
-        return "\(index + 1)/\(model.catalog.filtered.count)"
+        guard let index = model.catalog.index(of: file.url) else { return "" }
+        return "\(index + 1)/\(model.catalog.visibleCount)"
     }
 
     @ViewBuilder
@@ -1145,6 +1142,16 @@ struct ContentView: View {
         } else if let image = model.cachedViewerImage(file) {
             zoomableImage(image, dimmed: false)
                 .onAppear { retainedViewerImage = image }
+        } else if let thumbnail = model.cachedThumbnail(file) {
+            // 大图未解出时先用网格里的缩略图占位并压暗，避免用户误以为没切换。
+            ZStack {
+                zoomableImage(thumbnail, dimmed: true)
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(theme.spacingSM)
+                    .background(.regularMaterial, in: Capsule())
+                    .accessibilityLabel("正在加载")
+            }
         } else if let retained = retainedViewerImage {
             ZStack {
                 zoomableImage(retained, dimmed: true)

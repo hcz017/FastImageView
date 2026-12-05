@@ -4,6 +4,14 @@ import Observation
 
 public protocol FolderScanning {
     func scan(folder: URL) throws -> [ImageFile]
+    func scanWithIdentity(folder: URL) throws -> FolderScan
+}
+
+public extension FolderScanning {
+    /// 测试替身默认只提供文件列表；真实扫描器会同时返回文件身份。
+    func scanWithIdentity(folder: URL) throws -> FolderScan {
+        FolderScan(files: try scan(folder: folder), identityByName: [:])
+    }
 }
 
 public struct UndoEntry: Equatable, Sendable {
@@ -21,18 +29,47 @@ public protocol PreviewPipeline: AnyObject {
     var generation: Int { get }
     var onGenerationChange: (() -> Void)? { get set }
     func reset()
+    /// 切换目录。真实实现保留缩略图内存缓存；测试替身默认沿用 reset。
+    func beginFolder(url: URL)
+    /// 退出前把待写的磁盘索引刷出去。默认无需处理。
+    func flush()
     func cancel(url: URL)
     func requestThumbnail(file: ImageFile)
     func prefetchThumbnail(file: ImageFile)
     func cancelQueuedThumbnail(url: URL)
     func showViewer(current: ImageFile, previous: ImageFile?, next: ImageFile?, maxPixelSize: Int)
+    /// 带浏览方向预取的版本；`ahead` 按由近到远排列。
+    func showViewer(current: ImageFile, previous: ImageFile?, next: ImageFile?, ahead: [ImageFile], prefetchPixelSize: Int, maxPixelSize: Int)
     func showCompare(files: [ImageFile], maxPixelSize: Int)
     func cachedThumbnail(file: ImageFile) -> CGImage?
     func cachedViewerImage(file: ImageFile) -> CGImage?
     func didFail(url: URL) -> Bool
+    /// 缩略图排队/解码中的数量，供后台预热背压。测试替身默认 0。
+    var thumbnailBacklog: Int { get }
 }
 
 public extension PreviewPipeline {
+    /// 测试替身默认保持旧的“切目录即清空”行为。
+    func beginFolder(url: URL) {
+        reset()
+    }
+
+    func flush() {}
+
+    /// 测试替身默认忽略预取参数，行为与原 showViewer 一致。
+    func showViewer(
+        current: ImageFile,
+        previous: ImageFile?,
+        next: ImageFile?,
+        ahead: [ImageFile],
+        prefetchPixelSize: Int,
+        maxPixelSize: Int
+    ) {
+        showViewer(current: current, previous: previous, next: next, maxPixelSize: maxPixelSize)
+    }
+
+    var thumbnailBacklog: Int { 0 }
+
     /// 视口外的预取。测试替身默认并进普通缩略图请求。
     func prefetchThumbnail(file: ImageFile) {
         requestThumbnail(file: file)
@@ -89,24 +126,37 @@ public final class BrowserModel {
     private var recentList: RecentFolderList
     private let recentDefaults: UserDefaults?
     private let ratingStore: any RatingStoring
+    /// 分级版本号。后台扫描期间若用户改过分级，回主线程后按新值重算映射。
+    private var ratingsRevision = 0
     private var pendingSelectionURL: URL?
     private var pendingSelectionURLs: [URL] = []
+    /// 最近一次切换的方向（+1 向后、-1 向前），用于按浏览方向预取。
+    public private(set) var browsingDirection = 1
+    private var thumbnailWarmTask: Task<Void, Never>?
+    private let thumbnailWarmBacklog = 8
     private var undoStack: [UndoEntry] = []
     private var fileIdentity: [String: String] = [:]
+    /// 本次会话打开过的目录列表。再次切回时先铺网格，再后台扫描确认变化。
+    private var listingCache: [String: FolderScan] = [:]
+    private var listingCacheOrder: [String] = []
+    private let listingCacheLimit = 4
     private var folderRefreshTask: Task<Void, Never>?
     private var captureDateTask: Task<Void, Never>?
+    private var captureDateDelayTask: Task<Void, Never>?
     private var captureDateGeneration = 0
     /// 路径和修改时间都对上才算读过。文件被替换后会重新读。
     private var captureDateAttempted = Set<String>()
     private let captureDateLoader: any CaptureDateLoading
     private let captureDateStore: any CaptureDateStoring
-    private var viewerSourceURL: URL?
-    private let folderWatch: any FolderWatching
+    private var viewerSourceKey: ImageMetadataKey?
+    /// 后台元数据读回的代号：切换图片或目录后丢弃过期结果。
+    private var viewerSourceToken = 0
+    private var folderWatch: any FolderWatching
     private let scanner: any FolderScanning
     private let deletion: DeletionService
     private let previews: any PreviewPipeline
     private let cloudDownloader: any CloudDownloading
-    private let imageIO = ImageIOThumbnailDecoder()
+    private let metadataCache: ImageMetadataCache
     /// 正在下载（含排队）的云盘文件，供界面显示「下载中…」。
     public private(set) var cloudDownloadingURLs = Set<URL>()
     private var activeCloudURLs = Set<URL>()
@@ -126,7 +176,8 @@ public final class BrowserModel {
         ratingStore: any RatingStoring = InMemoryRatingStore(),
         cloudDownloader: any CloudDownloading = UbiquitousDownloader(),
         captureDateLoader: any CaptureDateLoading = ImageIOCaptureDateLoader(),
-        captureDateStore: any CaptureDateStoring = MemoryCaptureDateStore()
+        captureDateStore: any CaptureDateStoring = MemoryCaptureDateStore(),
+        metadataCache: ImageMetadataCache = ImageMetadataCache()
     ) {
         self.scanner = scanner
         self.deletion = deletion
@@ -139,6 +190,7 @@ public final class BrowserModel {
         self.cloudDownloader = cloudDownloader
         self.captureDateLoader = captureDateLoader
         self.captureDateStore = captureDateStore
+        self.metadataCache = metadataCache
         self.ratings = ratingStore.load()
         let savedSort = ImageSort(defaults: recentDefaults)
         if savedSort != .filename {
@@ -157,15 +209,18 @@ public final class BrowserModel {
 
     public static func live() -> BrowserModel {
         let defaults = UserDefaults.standard
+        // 网格与查看器共享同一份元数据缓存，避免切图时重复读文件头。
+        let metadata = ImageMetadataCache()
         return BrowserModel(
             scanner: FolderScanner(),
             deletion: DeletionService(storage: FileManagerTrashStorage()),
-            previews: LivePreviewPipeline(diskThumbnails: ThumbnailDiskStore.live()),
+            previews: LivePreviewPipeline(diskThumbnails: ThumbnailDiskStore.live(), metadataCache: metadata),
             recentFolders: RecentFolderList(defaults: defaults),
             recentDefaults: defaults,
             folderWatch: DispatchFolderWatch(),
             ratingStore: UserDefaultsRatingStore(defaults: defaults),
-            captureDateStore: CaptureDateDiskStore.live() ?? MemoryCaptureDateStore()
+            captureDateStore: CaptureDateDiskStore.live() ?? MemoryCaptureDateStore(),
+            metadataCache: metadata
         )
     }
 
@@ -269,18 +324,48 @@ public final class BrowserModel {
         if mode == .viewer { closeViewer() }
         self.screenLongEdge = screenLongEdge
         compareFiles = files
-        compareSourceSizes = Dictionary(
-            uniqueKeysWithValues: files.compactMap { file in
-                guard file.iCloudState != .notDownloaded else { return nil }
-                return imageIO.pixelSize(url: file.url).map { (file.url, $0) }
+        compareSourceSizes = [:]
+        var pending: [(url: URL, modified: Date)] = []
+        for file in files where file.iCloudState != .notDownloaded {
+            let key = ImageMetadataKey(url: file.url, modified: file.modificationDate)
+            switch metadataCache.lookup(key: key) {
+            case .hit(let size):
+                if let size { compareSourceSizes[file.url] = size }
+            case .miss:
+                pending.append((file.url, file.modificationDate))
             }
-        )
+        }
         compareZoom = .fit
         comparePan = .zero
         compareLayouts = [:]
         mode = .compare
         refreshCompareImages()
+        loadCompareSourceSizes(pending)
         return true
+    }
+
+    /// 未命中缓存的对比图在后台补读；回主线程后只更新仍在本轮对比里的文件。
+    private func loadCompareSourceSizes(_ pending: [(url: URL, modified: Date)]) {
+        guard !pending.isEmpty else { return }
+        let cache = metadataCache
+        Task.detached(priority: .utility) {
+            var sizes: [URL: ImagePixelSize] = [:]
+            for entry in pending {
+                guard cache.claimLoad(url: entry.url, modified: entry.modified) else { continue }
+                if let size = cache.load(url: entry.url, modified: entry.modified) {
+                    sizes[entry.url] = size
+                }
+            }
+            guard !sizes.isEmpty else { return }
+            let loaded = sizes
+            await MainActor.run { [weak self] in
+                guard let self, self.mode == .compare else { return }
+                let active = Set(self.compareFiles.map(\.url))
+                for (url, size) in loaded where active.contains(url) {
+                    self.compareSourceSizes[url] = size
+                }
+            }
+        }
     }
 
     public func closeCompare() {
@@ -291,6 +376,7 @@ public final class BrowserModel {
         compareZoom = .fit
         comparePan = .zero
         compareLayouts = [:]
+        startThumbnailWarm()
     }
 
     public func openViewerFromCompare(url: URL, screenLongEdge: Int) {
@@ -307,6 +393,7 @@ public final class BrowserModel {
         )
         closeCompare()
         compareReturn = snapshot
+        browsingDirection = 1
         zoom = .fit
         pan = .zero
         mode = .viewer
@@ -324,8 +411,7 @@ public final class BrowserModel {
         compareZoom = snapshot.zoom
         comparePan = snapshot.pan
         compareLayouts = [:]
-        viewerSourceSize = nil
-        viewerSourceURL = nil
+        resetViewerSource()
         mode = .compare
         refreshCompareImages()
         return true
@@ -463,6 +549,10 @@ public final class BrowserModel {
         isScanning = true
         resetCloudDownloads()
         resetCaptureDates()
+        resetViewerSource()
+        thumbnailWarmTask?.cancel()
+        thumbnailWarmTask = nil
+        browsingDirection = 1
         return generation
     }
 
@@ -473,6 +563,7 @@ public final class BrowserModel {
             sort.save(to: recentDefaults)
         }
         scheduleCaptureDateLoad()
+        startThumbnailWarm()
     }
 
     public func setSortDirection(_ direction: ImageSortDirection) {
@@ -481,49 +572,76 @@ public final class BrowserModel {
         if let recentDefaults {
             direction.save(to: recentDefaults)
         }
+        startThumbnailWarm()
     }
 
     private func resetCaptureDates() {
         captureDateTask?.cancel()
         captureDateTask = nil
+        captureDateDelayTask?.cancel()
+        captureDateDelayTask = nil
         captureDateGeneration += 1
         captureDateAttempted = []
         catalog.clearCaptureDates()
     }
 
-    /// 打开文件夹后就预读拍摄时间。缓存命中立刻合并；未命中的分批并行读取，读完一批就重排。
+    /// 打开文件夹后预读拍摄时间。按文件名等排序时延后 300ms 再开始，避免和首屏抢主线程；
+    /// 按拍摄时间排序时立即开始。缓存查询和 EXIF 读取都在后台完成。
     private func scheduleCaptureDateLoad() {
+        if catalog.sort == .captureTime {
+            captureDateDelayTask?.cancel()
+            captureDateDelayTask = nil
+            startCaptureDateLoad()
+            return
+        }
+        guard captureDateDelayTask == nil else { return }
+        captureDateDelayTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.captureDateDelayTask = nil
+            self.startCaptureDateLoad()
+        }
+    }
+
+    private func startCaptureDateLoad() {
         let pending = catalog.files.filter { file in
             file.iCloudState != .notDownloaded && !captureDateAttempted.contains(captureAttemptKey(file))
         }
         guard !pending.isEmpty else { return }
         captureDateAttempted.formUnion(pending.map(captureAttemptKey))
 
-        var knownDates: [URL: Date] = [:]
-        var misses: [ImageFile] = []
-        misses.reserveCapacity(pending.count)
-        for file in pending {
-            switch captureDateStore.knowledge(path: file.url.path, modified: file.modificationDate) {
-            case .unknown:
-                misses.append(file)
-            case .known(let date):
-                if let date {
-                    knownDates[file.url] = date
-                }
-            }
-        }
-        if !knownDates.isEmpty {
-            catalog.mergeCaptureDates(knownDates)
-        }
-        guard !misses.isEmpty else { return }
-
         let token = captureDateGeneration
         let loader = captureDateLoader
         let store = captureDateStore
         let priority: TaskPriority = catalog.sort == .captureTime ? .userInitiated : .utility
         captureDateTask = Task.detached(priority: priority) {
+            // 缓存查询放到后台，主线程不再为每个文件加一次锁。
+            var knownDates: [URL: Date] = [:]
+            var misses: [ImageFile] = []
+            misses.reserveCapacity(pending.count)
+            for file in pending {
+                switch store.knowledge(path: file.path, modified: file.modificationDate) {
+                case .unknown:
+                    misses.append(file)
+                case .known(let date):
+                    if let date {
+                        knownDates[file.url] = date
+                    }
+                }
+            }
+            if !knownDates.isEmpty {
+                let known = knownDates
+                await MainActor.run { [weak self] in
+                    guard let self, token == self.captureDateGeneration else { return }
+                    self.catalog.mergeCaptureDates(known, reorder: false)
+                    self.catalog.reorderByCaptureTimeIfNeeded()
+                }
+            }
+            guard !misses.isEmpty else { return }
+
             let batchSize = 16
             var index = 0
+            var lastReorder = Date.distantPast
             while index < misses.count {
                 if Task.isCancelled { return }
                 let end = min(index + batchSize, misses.count)
@@ -534,7 +652,7 @@ public final class BrowserModel {
                 let facts = reads.compactMap { read -> CaptureDateFact? in
                     guard let file = batch.first(where: { $0.url == read.url }) else { return nil }
                     return CaptureDateFact(
-                        path: file.url.path,
+                        path: file.path,
                         modified: file.modificationDate,
                         capturedAt: read.capturedAt
                     )
@@ -545,17 +663,29 @@ public final class BrowserModel {
                         partial[read.url] = date
                     }
                 }
+                let now = Date()
+                let shouldReorder = now.timeIntervalSince(lastReorder) >= 0.5
+                if shouldReorder {
+                    lastReorder = now
+                }
                 await MainActor.run { [weak self] in
                     guard let self, token == self.captureDateGeneration else { return }
-                    guard !dates.isEmpty else { return }
-                    self.catalog.mergeCaptureDates(dates)
+                    self.catalog.mergeCaptureDates(dates, reorder: false)
+                    if shouldReorder {
+                        self.catalog.reorderByCaptureTimeIfNeeded()
+                    }
                 }
+            }
+            // 最后一批即使没到节流间隔也要补一次，保证最终顺序正确。
+            await MainActor.run { [weak self] in
+                guard let self, token == self.captureDateGeneration else { return }
+                self.catalog.reorderByCaptureTimeIfNeeded()
             }
         }
     }
 
     private func captureAttemptKey(_ file: ImageFile) -> String {
-        "\(file.url.path)|\(CaptureDateIndex.millis(file.modificationDate))"
+        "\(file.path)|\(CaptureDateIndex.millis(file.modificationDate))"
     }
 
     private nonisolated static func loadCaptureDates(
@@ -597,10 +727,56 @@ public final class BrowserModel {
     public func open(folder: URL, selecting file: URL? = nil, selectingMany: [URL] = [], screenLongEdge: Int? = nil) {
         let token = beginOpening(folder: folder, selecting: file, selectingMany: selectingMany, screenLongEdge: screenLongEdge)
         let scanner = self.scanner
+        let ratingsSnapshot = ratings
+        let ratingsRevision = ratingsRevision
+        // 本次会话打开过这个目录：立即用上次的列表铺网格，扫描变化交给后台。
+        let cached = cachedListing(for: folder)
+        if let cached {
+            acceptScan(
+                generation: token,
+                outcome: .success(cached.files),
+                identityByName: cached.identityByName,
+                ratingsMap: Self.ratingsMap(for: cached.files, ratings: ratingsSnapshot),
+                ratingsRevision: ratingsRevision
+            )
+        }
         Task.detached(priority: .userInitiated) {
-            let outcome = Result { try scanner.scan(folder: folder) }
+            // 扫描、identity 与分级映射全部在后台算好，主线程只接收结果。
+            let outcome = Result {
+                let scan = try scanner.scanWithIdentity(folder: folder)
+                return (scan, Self.ratingsMap(for: scan.files, ratings: ratingsSnapshot))
+            }
             await MainActor.run { [weak self] in
-                self?.acceptScan(generation: token, outcome: outcome)
+                guard let self else { return }
+                if cached != nil {
+                    // 网格已经出现；只把后台扫描的差异合并进来。
+                    guard self.generation == token else { return }
+                    switch outcome {
+                    case .success(let listing):
+                        self.applyFolderListing(
+                            listing.0.files,
+                            identityByName: listing.0.identityByName,
+                            ratingsMap: listing.1,
+                            ratingsRevision: ratingsRevision
+                        )
+                        self.rememberListing(listing.0, for: folder)
+                    case .failure(let error):
+                        self.statusMessage = error.localizedDescription
+                    }
+                    return
+                }
+                switch outcome {
+                case .success(let listing):
+                    self.acceptScan(
+                        generation: token,
+                        outcome: .success(listing.0.files),
+                        identityByName: listing.0.identityByName,
+                        ratingsMap: listing.1,
+                        ratingsRevision: ratingsRevision
+                    )
+                case .failure(let error):
+                    self.acceptScan(generation: token, outcome: .failure(error))
+                }
             }
         }
     }
@@ -631,9 +807,9 @@ public final class BrowserModel {
         pendingSelectionURL = url
         pendingSelectionURLs = []
         let token = beginOpen()
-        previews.reset()
+        previews.beginFolder(url: folder)
         undoStack.removeAll()
-        catalog.replaceFiles([file])
+        catalog.replaceFiles([file], alreadySorted: true)
         folderURL = folder
         recentList.remember(folder)
         recentFolders = recentList.urls
@@ -645,16 +821,32 @@ public final class BrowserModel {
         openError = nil
         select(url: file.url)
         mode = .viewer
-        fileIdentity = FileIdentity.byPath([file])
+        fileIdentity = [:]
         pendingSelectionURL = nil
         watchCurrentFolder()
         refreshViewer()
 
         let scanner = self.scanner
+        let ratingsSnapshot = ratings
+        let ratingsRevision = ratingsRevision
         Task.detached(priority: .userInitiated) {
-            let outcome = Result { try scanner.scan(folder: folder) }
+            let outcome = Result {
+                let scan = try scanner.scanWithIdentity(folder: folder)
+                return (scan, Self.ratingsMap(for: scan.files, ratings: ratingsSnapshot))
+            }
             await MainActor.run { [weak self] in
-                self?.acceptDirectScan(generation: token, outcome: outcome)
+                switch outcome {
+                case .success(let listing):
+                    self?.acceptDirectScan(
+                        generation: token,
+                        outcome: .success(listing.0.files),
+                        identityByName: listing.0.identityByName,
+                        ratingsMap: listing.1,
+                        ratingsRevision: ratingsRevision
+                    )
+                case .failure(let error):
+                    self?.acceptDirectScan(generation: token, outcome: .failure(error))
+                }
             }
         }
     }
@@ -684,7 +876,13 @@ public final class BrowserModel {
         return beginOpen()
     }
 
-    public func acceptScan(generation: Int, outcome: Result<[ImageFile], Error>) {
+    public func acceptScan(
+        generation: Int,
+        outcome: Result<[ImageFile], Error>,
+        identityByName: [String: String]? = nil,
+        ratingsMap: [URL: Int]? = nil,
+        ratingsRevision: Int? = nil
+    ) {
         guard generation == self.generation else { return }
         isScanning = false
         switch outcome {
@@ -698,11 +896,17 @@ public final class BrowserModel {
                 statusMessage = error.localizedDescription
             }
         case .success(let files):
-            previews.reset()
+            if let folder = pendingFolderURL ?? folderURL {
+                previews.beginFolder(url: folder)
+            } else {
+                previews.reset()
+            }
             closeCompare()
             undoStack.removeAll()
-            catalog.replaceFiles(files)
-            syncCatalogRatings()
+            let map = (ratingsMap != nil && (ratingsRevision == nil || ratingsRevision == self.ratingsRevision))
+                ? ratingsMap!
+                : catalogRatings(for: files)
+            catalog.replaceFiles(files, ratings: map, alreadySorted: true)
             folderURL = pendingFolderURL
             if let folder = pendingFolderURL {
                 recentList.remember(folder)
@@ -714,9 +918,9 @@ public final class BrowserModel {
             zoom = .fit
             pan = .zero
             openError = nil
-            let many = files.filter { file in
-                pendingSelectionURLs.contains { $0.standardizedFileURL.path == file.url.standardizedFileURL.path }
-            }
+            // 先把待选路径标准化一次，避免对目录里每个文件都调用 standardizedFileURL。
+            let pendingPaths = Set(pendingSelectionURLs.map(\.standardizedFileURL.path))
+            let many = files.filter { pendingPaths.contains($0.path) }
             if many.count > 1 {
                 var next = catalog
                 next.applySelection(url: many[0].url, gesture: .only)
@@ -726,7 +930,7 @@ public final class BrowserModel {
                 catalog = next
                 mode = .grid
             } else if let wanted = (many.first?.url ?? pendingSelectionURL)?.standardizedFileURL.path,
-               let match = files.first(where: { $0.url.standardizedFileURL.path == wanted }) {
+               let match = files.first(where: { $0.path == wanted }) {
                 select(url: match.url)
                 mode = .viewer
                 refreshViewer()
@@ -735,23 +939,38 @@ public final class BrowserModel {
             }
             pendingSelectionURL = nil
             pendingSelectionURLs = []
-            fileIdentity = FileIdentity.byPath(files)
+            fileIdentity = identityByName ?? FileIdentity.byName(files)
             watchCurrentFolder()
             scheduleCaptureDateLoad()
+            startThumbnailWarm()
+            rememberListing(FolderScan(files: files, identityByName: fileIdentity), for: folderURL)
         }
     }
 
     /// 单图直接打开后的后台扫描结果：只补全列表，不重置已显示的图、缩放和选中项。
-    private func acceptDirectScan(generation: Int, outcome: Result<[ImageFile], Error>) {
+    private func acceptDirectScan(
+        generation: Int,
+        outcome: Result<[ImageFile], Error>,
+        identityByName: [String: String]? = nil,
+        ratingsMap: [URL: Int]? = nil,
+        ratingsRevision: Int? = nil
+    ) {
         guard generation == self.generation else { return }
         isScanning = false
         switch outcome {
         case .failure(let error):
             statusMessage = error.localizedDescription
         case .success(let files):
-            catalog.refresh(with: files)
-            fileIdentity = FileIdentity.byPath(files)
+            catalog.refresh(with: files, alreadySorted: true)
+            if let ratingsMap, ratingsRevision == nil || ratingsRevision == self.ratingsRevision {
+                catalog.ratings = ratingsMap
+            } else {
+                syncCatalogRatings()
+            }
+            fileIdentity = identityByName ?? FileIdentity.byName(files)
             scheduleCaptureDateLoad()
+            startThumbnailWarm()
+            rememberListing(FolderScan(files: files, identityByName: fileIdentity), for: folderURL)
             if mode == .viewer {
                 if catalog.selectedFile == nil {
                     mode = .grid
@@ -762,18 +981,29 @@ public final class BrowserModel {
         }
     }
 
-    func applyFolderListing(_ files: [ImageFile], identityByPath: [String: String]) {
-        let selectedPath = catalog.selectionID?.standardizedFileURL.path
+    func applyFolderListing(
+        _ files: [ImageFile],
+        identityByName: [String: String],
+        ratingsMap: [URL: Int]? = nil,
+        ratingsRevision: Int? = nil
+    ) {
+        let selectedName = catalog.selectionID?.lastPathComponent
         if files == catalog.files {
-            fileIdentity = identityByPath
+            fileIdentity = identityByName
+            rememberListing(FolderScan(files: files, identityByName: identityByName), for: folderURL)
             return
         }
         let oldURLs = Set(catalog.files.map(\.url))
-        let oldToken = selectedPath.flatMap { fileIdentity[$0] }
-        let renamed = renamedSelection(selectedPath: selectedPath, oldToken: oldToken, files: files, identityByPath: identityByPath)
-        catalog.refresh(with: files, renamedSelection: renamed)
-        syncCatalogRatings()
-        fileIdentity = identityByPath
+        let oldToken = selectedName.flatMap { fileIdentity[$0] }
+        let renamed = renamedSelection(selectedName: selectedName, oldToken: oldToken, files: files, identityByName: identityByName)
+        catalog.refresh(with: files, renamedSelection: renamed, alreadySorted: true)
+        // 后台扫描已算好映射时直接套用；扫描期间改过分级则回主线程重算。
+        if let ratingsMap, ratingsRevision == nil || ratingsRevision == self.ratingsRevision {
+            catalog.ratings = ratingsMap
+        } else {
+            syncCatalogRatings()
+        }
+        fileIdentity = identityByName
         scheduleCaptureDateLoad()
         listingRevision += 1
         for url in oldURLs.subtracting(files.map(\.url)) {
@@ -785,12 +1015,45 @@ public final class BrowserModel {
         } else if mode == .compare {
             refreshCompare()
         }
+        startThumbnailWarm()
+        rememberListing(FolderScan(files: files, identityByName: fileIdentity), for: folderURL)
     }
 
-    private func renamedSelection(selectedPath: String?, oldToken: String?, files: [ImageFile], identityByPath: [String: String]) -> URL? {
-        guard let selectedPath, let oldToken else { return nil }
-        guard !files.contains(where: { $0.url.standardizedFileURL.path == selectedPath }) else { return nil }
-        return files.first { identityByPath[$0.url.standardizedFileURL.path] == oldToken }?.url
+    private func listingKey(for folder: URL) -> String {
+        folder.standardizedFileURL.path
+    }
+
+    private func cachedListing(for folder: URL) -> FolderScan? {
+        let key = listingKey(for: folder)
+        guard let scan = listingCache[key] else { return nil }
+        listingCacheOrder.removeAll { $0 == key }
+        listingCacheOrder.append(key)
+        return scan
+    }
+
+    private func rememberListing(_ scan: FolderScan, for folder: URL?) {
+        guard let folder else { return }
+        let key = listingKey(for: folder)
+        listingCache[key] = scan
+        listingCacheOrder.removeAll { $0 == key }
+        listingCacheOrder.append(key)
+        while listingCacheOrder.count > listingCacheLimit {
+            let victim = listingCacheOrder.removeFirst()
+            listingCache.removeValue(forKey: victim)
+        }
+    }
+
+    private func invalidateListingCache(for folder: URL?) {
+        guard let folder else { return }
+        let key = listingKey(for: folder)
+        listingCache.removeValue(forKey: key)
+        listingCacheOrder.removeAll { $0 == key }
+    }
+
+    private func renamedSelection(selectedName: String?, oldToken: String?, files: [ImageFile], identityByName: [String: String]) -> URL? {
+        guard let selectedName, let oldToken else { return nil }
+        guard !files.contains(where: { $0.filename == selectedName }) else { return nil }
+        return files.first { identityByName[$0.filename] == oldToken }?.url
     }
 
     private func watchCurrentFolder() {
@@ -814,15 +1077,25 @@ public final class BrowserModel {
             guard !Task.isCancelled, let folder else { return }
             guard self.folderURL == folder, self.generation == token else { return }
             let scanner = self.scanner
+            let ratingsSnapshot = self.ratings
+            let ratingsRevision = self.ratingsRevision
             let outcome = await Task.detached(priority: .utility) {
-                Result { try scanner.scan(folder: folder) }
+                Result {
+                    let scan = try scanner.scanWithIdentity(folder: folder)
+                    return (scan, Self.ratingsMap(for: scan.files, ratings: ratingsSnapshot))
+                }
             }.value
             guard !Task.isCancelled, self.folderURL == folder, self.generation == token else { return }
             switch outcome {
             case .failure(let error):
                 self.statusMessage = error.localizedDescription
-            case .success(let files):
-                self.applyFolderListing(files, identityByPath: FileIdentity.byPath(files))
+            case .success(let listing):
+                self.applyFolderListing(
+                    listing.0.files,
+                    identityByName: listing.0.identityByName,
+                    ratingsMap: listing.1,
+                    ratingsRevision: ratingsRevision
+                )
             }
         }
     }
@@ -833,6 +1106,7 @@ public final class BrowserModel {
         next.clampSelection()
         catalog = next
         leaveViewerIfNeeded()
+        startThumbnailWarm()
     }
 
     public func toggleFormat(_ format: ImageFormat) {
@@ -842,6 +1116,7 @@ public final class BrowserModel {
         next.clampSelection()
         catalog = next
         leaveViewerIfNeeded()
+        startThumbnailWarm()
     }
 
     // MARK: 分级
@@ -858,7 +1133,7 @@ public final class BrowserModel {
     public var canRate: Bool { !ratingTargets.isEmpty }
 
     public func rating(for file: ImageFile) -> Int? {
-        ratings[file.url.standardizedFileURL.path]
+        ratings[file.path]
     }
 
     /// 作用于当前目标：若全部已是该等级则清除，否则统一设为该等级。
@@ -869,7 +1144,7 @@ public final class BrowserModel {
         let allAtLevel = targets.allSatisfy { rating(for: $0) == level }
         var next = ratings
         for file in targets {
-            let key = file.url.standardizedFileURL.path
+            let key = file.path
             if allAtLevel {
                 next.removeValue(forKey: key)
             } else {
@@ -885,7 +1160,7 @@ public final class BrowserModel {
         var next = ratings
         var changed = false
         for file in targets {
-            if next.removeValue(forKey: file.url.standardizedFileURL.path) != nil {
+            if next.removeValue(forKey: file.path) != nil {
                 changed = true
             }
         }
@@ -925,6 +1200,7 @@ public final class BrowserModel {
 
     private func applyRatings(_ next: [String: Int]) {
         ratings = next
+        ratingsRevision += 1
         ratingStore.save(next)
         var updated = catalog
         updated.ratings = catalogRatings(for: updated.files)
@@ -938,9 +1214,15 @@ public final class BrowserModel {
     }
 
     private func catalogRatings(for files: [ImageFile]) -> [URL: Int] {
+        Self.ratingsMap(for: files, ratings: ratings)
+    }
+
+    /// 后台扫描线程使用：只读快照，不触碰主线程状态。
+    private nonisolated static func ratingsMap(for files: [ImageFile], ratings: [String: Int]) -> [URL: Int] {
         var map: [URL: Int] = [:]
+        map.reserveCapacity(files.count)
         for file in files {
-            if let level = ratings[file.url.standardizedFileURL.path] {
+            if let level = ratings[file.path] {
                 map[file.url] = level
             }
         }
@@ -955,6 +1237,7 @@ public final class BrowserModel {
 
     public func moveSelection(by delta: Int, screenLongEdge: Int) {
         self.screenLongEdge = screenLongEdge
+        browsingDirection = delta >= 0 ? 1 : -1
         var next = catalog
         next.moveSelection(by: delta)
         catalog = next
@@ -964,6 +1247,7 @@ public final class BrowserModel {
 
     public func moveSelection(byRows rows: Int, columns: Int, screenLongEdge: Int) {
         self.screenLongEdge = screenLongEdge
+        browsingDirection = rows >= 0 ? 1 : -1
         var next = catalog
         next.moveSelection(byRows: rows, columns: max(columns, 1))
         catalog = next
@@ -973,6 +1257,7 @@ public final class BrowserModel {
 
     public func openViewer(screenLongEdge: Int) {
         guard catalog.selectedFile != nil else { return }
+        browsingDirection = 1
         compareReturn = nil
         if mode == .compare { closeCompare() }
         self.screenLongEdge = screenLongEdge
@@ -985,8 +1270,9 @@ public final class BrowserModel {
     public func closeViewer() {
         if mode == .viewer { mode = .grid }
         compareReturn = nil
-        viewerSourceSize = nil
-        viewerSourceURL = nil
+        resetViewerSource()
+        // 进入大图时丢弃了排队的缩略图，回到网格后重新补上（已缓存的会直接跳过）。
+        startThumbnailWarm()
     }
 
     public func setFit(_ fit: ViewerFit, screenLongEdge: Int) {
@@ -1092,6 +1378,7 @@ public final class BrowserModel {
         var next = catalog
         _ = next.remove(urls: removed)
         catalog = next
+        invalidateListingCache(for: folderURL)
         for url in removed {
             previews.cancel(url: url)
             cancelCloudDownload(url)
@@ -1127,6 +1414,7 @@ public final class BrowserModel {
         var next = catalog
         next.restore(restored)
         catalog = next
+        invalidateListingCache(for: folderURL)
         scheduleCaptureDateLoad()
         if mode == .compare {
             refreshCompare()
@@ -1159,7 +1447,8 @@ public final class BrowserModel {
 
     /// 当前格子上下各若干行。未下载的云端文件不预取，也不因此开始下载。
     public func prefetchThumbnails(around file: ImageFile, columns: Int, rows: Int = ThumbnailPrefetch.rows) {
-        let nearby = ThumbnailPrefetch.files(around: file, in: catalog.filtered, columns: columns, rows: rows)
+        guard let index = catalog.index(of: file.url) else { return }
+        let nearby = ThumbnailPrefetch.files(aroundIndex: index, in: catalog.filtered, columns: columns, rows: rows)
         for item in nearby where item.iCloudState != .notDownloaded {
             previews.prefetchThumbnail(file: item)
         }
@@ -1268,8 +1557,14 @@ public final class BrowserModel {
             var nextCompare = compareFiles
             nextCompare[index].iCloudState = .downloaded
             compareFiles = nextCompare
-            if let size = imageIO.pixelSize(url: url) {
-                compareSourceSizes[url] = size
+            let file = nextCompare[index]
+            let key = ImageMetadataKey(url: url, modified: file.modificationDate)
+            switch metadataCache.lookup(key: key) {
+            case .hit(let size):
+                if let size { compareSourceSizes[url] = size }
+            case .miss:
+                // 首次下载完成不阻塞主线程；布局先用已解码尺寸兜底。
+                loadCompareSourceSizes([(url, file.modificationDate)])
             }
         }
         guard let updatedFile else { return }
@@ -1319,6 +1614,7 @@ public final class BrowserModel {
         var next = catalog
         _ = next.remove(urls: [url])
         catalog = next
+        invalidateListingCache(for: folderURL)
         if mode == .compare {
             refreshCompare()
         } else if mode == .viewer && catalog.selectedFile == nil {
@@ -1363,22 +1659,94 @@ public final class BrowserModel {
     private func refreshViewer() {
         guard let current = catalog.selectedFile else { return }
         rememberViewerSourceSize(for: current.url)
-        let items = catalog.filtered
-        let index = items.firstIndex(where: { $0.url == current.url })
-        let previous = index.flatMap { $0 > 0 ? items[$0 - 1] : nil }
-        let next = index.flatMap { $0 + 1 < items.count ? items[$0 + 1] : nil }
+        let previous = catalog.neighbor(of: current.url, offset: -1)
+        let next = catalog.neighbor(of: current.url, offset: 1)
         for file in [current] + [previous, next].compactMap({ $0 }) where file.iCloudState == .notDownloaded {
             requestCloudDownload(file)
         }
         let pixels = PreviewMaxPixel.viewer(zoom: zoom, screenLongEdge: screenLongEdge)
-        previews.showViewer(current: current, previous: previous, next: next, maxPixelSize: pixels)
+        let prefetchPixels = PreviewMaxPixel.viewer(zoom: .fit, screenLongEdge: screenLongEdge)
+        previews.showViewer(
+            current: current,
+            previous: previous,
+            next: next,
+            ahead: viewerAheadFiles(for: current.url),
+            prefetchPixelSize: prefetchPixels,
+            maxPixelSize: pixels
+        )
     }
 
+    /// 浏览方向上紧接着的几张，按由近到远。
+    private func viewerAheadFiles(for url: URL, count: Int = 3) -> [ImageFile] {
+        (1...count).compactMap { catalog.neighbor(of: url, offset: $0 * browsingDirection) }
+    }
+
+    /// 打开或筛选变化后按显示顺序预热缩略图。带背压：前台滚动请求优先，
+    /// 队列浅了才继续喂，避免一次塞满上千个任务。
+    private func startThumbnailWarm() {
+        thumbnailWarmTask?.cancel()
+        let files = catalog.filtered
+        guard !files.isEmpty else {
+            thumbnailWarmTask = nil
+            return
+        }
+        let token = generation
+        thumbnailWarmTask = Task { @MainActor [weak self] in
+            for file in files {
+                guard let self, !Task.isCancelled, token == self.generation else { return }
+                // 大图/对比模式下把解码槽位让给查看器，回到网格再继续预热。
+                while self.mode == .viewer || self.mode == .compare {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    if Task.isCancelled || token != self.generation { return }
+                }
+                while self.previews.thumbnailBacklog >= self.thumbnailWarmBacklog {
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                    if Task.isCancelled || token != self.generation { return }
+                }
+                guard file.iCloudState != .notDownloaded else { continue }
+                self.previews.prefetchThumbnail(file: file)
+            }
+        }
+    }
+
+    /// 切图时不再同步读图片头：命中缓存立即用，未命中先留空、后台补读。
     private func rememberViewerSourceSize(for url: URL) {
-        if viewerSourceURL == url, viewerSourceSize != nil { return }
-        guard let file = catalog.files.first(where: { $0.url == url }),
-              file.iCloudState != .notDownloaded else { return }
-        viewerSourceURL = url
-        viewerSourceSize = imageIO.pixelSize(url: url)
+        guard let index = catalog.index(of: url) else { return }
+        let file = catalog.filtered[index]
+        guard file.iCloudState != .notDownloaded else { return }
+        let key = ImageMetadataKey(url: file.url, modified: file.modificationDate)
+        if viewerSourceKey != key {
+            viewerSourceKey = key
+            viewerSourceSize = nil
+            viewerSourceToken += 1
+        }
+        switch metadataCache.lookup(key: key) {
+        case .hit(let size):
+            viewerSourceSize = size
+        case .miss:
+            guard metadataCache.claimLoad(key: key) else { return }
+            viewerSourceToken += 1
+            let token = viewerSourceToken
+            let cache = metadataCache
+            Task.detached(priority: .utility) {
+                let size = cache.load(key: key)
+                await MainActor.run { [weak self] in
+                    guard let self, token == self.viewerSourceToken, self.viewerSourceKey == key else { return }
+                    self.viewerSourceSize = size
+                }
+            }
+        }
+    }
+
+    private func resetViewerSource() {
+        viewerSourceKey = nil
+        viewerSourceSize = nil
+        viewerSourceToken += 1
+    }
+
+    /// 退出前把待写的磁盘索引刷出去。
+    public func flushCaches() {
+        previews.flush()
+        captureDateStore.flush()
     }
 }

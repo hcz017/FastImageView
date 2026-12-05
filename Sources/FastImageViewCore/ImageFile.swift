@@ -71,12 +71,22 @@ public struct ImageFile: Equatable, Identifiable, Sendable {
     public var format: ImageFormat
     public var modificationDate: Date
     public var iCloudState: ICloudState
+    /// 文件路径的缓存。`URL.path` 每次访问都要桥接/解码，50,000 个文件累计可达上百毫秒。
+    public let path: String
 
-    public init(url: URL, filename: String, format: ImageFormat, modificationDate: Date, iCloudState: ICloudState) {
+    public init(
+        url: URL,
+        filename: String,
+        format: ImageFormat,
+        modificationDate: Date,
+        iCloudState: ICloudState,
+        path: String? = nil
+    ) {
         self.url = url
         self.filename = filename
         self.format = format
         self.modificationDate = modificationDate
         self.iCloudState = iCloudState
+        self.path = path ?? url.path
     }
 }

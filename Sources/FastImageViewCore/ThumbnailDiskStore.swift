@@ -71,17 +71,24 @@ public struct ThumbnailDiskIndex: Equatable, Codable, Sendable {
     }
 
     private mutating func evict(protecting protected: String) -> [String] {
-        var removed: [String] = []
-        while totalBytes > byteLimit {
-            let victims = records.filter { $0.key != protected }
-            guard let oldest = victims.min(by: { lhs, rhs in
+        guard totalBytes > byteLimit else { return [] }
+        // 一次排好序，淘汰到九成上限，避免每写一张都重新全表扫描。
+        let target = byteLimit * 9 / 10
+        let candidates = records
+            .filter { $0.key != protected }
+            .sorted { lhs, rhs in
                 if lhs.value.lastAccess == rhs.value.lastAccess {
                     return lhs.key < rhs.key
                 }
                 return lhs.value.lastAccess < rhs.value.lastAccess
-            }) else { break }
-            removed.append(oldest.value.fileName)
-            records.removeValue(forKey: oldest.key)
+            }
+        var removed: [String] = []
+        var bytes = totalBytes
+        for (key, record) in candidates {
+            guard bytes > target else { break }
+            bytes -= record.bytes
+            removed.append(record.fileName)
+            records.removeValue(forKey: key)
         }
         return removed
     }
@@ -95,13 +102,27 @@ public final class ThumbnailDiskStore: @unchecked Sendable {
 
     public let directory: URL
     private let lock = NSLock()
+    /// 串行化索引文件落盘，保证后生成的快照不会被旧快照覆盖。
+    private let persistLock = NSLock()
     private var index: ThumbnailDiskIndex
     private let indexURL: URL
+    private let policy: ThumbnailPersistPolicy
+    private let scheduler: any ThumbnailFlushScheduling
+    private var pendingWrites = 0
     private var readsSinceFlush = 0
+    private var accessDirty = false
+    private var immediateFlushScheduled = false
 
-    public init(directory: URL, byteLimit: Int = ThumbnailDiskStore.byteLimit) throws {
+    public init(
+        directory: URL,
+        byteLimit: Int = ThumbnailDiskStore.byteLimit,
+        policy: ThumbnailPersistPolicy = ThumbnailPersistPolicy(),
+        scheduler: any ThumbnailFlushScheduling = DispatchThumbnailFlushScheduler()
+    ) throws {
         self.directory = directory
         self.indexURL = directory.appendingPathComponent(Self.indexName)
+        self.policy = policy
+        self.scheduler = scheduler
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: indexURL),
            var loaded = try? JSONDecoder().decode(ThumbnailDiskIndex.self, from: data) {
@@ -111,6 +132,11 @@ public final class ThumbnailDiskStore: @unchecked Sendable {
             index = ThumbnailDiskIndex(byteLimit: byteLimit)
         }
         reconcileLocked()
+    }
+
+    deinit {
+        scheduler.cancel()
+        flush()
     }
 
     public static func liveDirectory() -> URL {
@@ -133,14 +159,17 @@ public final class ThumbnailDiskStore: @unchecked Sendable {
         let fileURL = directory.appendingPathComponent(record.fileName)
         index.touch(key: key, at: Date())
         readsSinceFlush += 1
-        let shouldFlush = readsSinceFlush >= Self.flushEveryReads
-        if shouldFlush { readsSinceFlush = 0 }
+        var accessUpdateDue = false
+        if readsSinceFlush >= Self.flushEveryReads {
+            readsSinceFlush = 0
+            accessDirty = true
+            accessUpdateDue = true
+        }
         lock.unlock()
 
-        if shouldFlush {
-            lock.lock()
-            persistLocked()
-            lock.unlock()
+        // access 更新只排一次合并写，不在解码线程同步落盘。
+        if accessUpdateDue {
+            scheduleFlush(force: true)
         }
 
         // ImageIO 解码放在锁外，否则磁盘命中的缩略图会被这个锁串行化。
@@ -171,42 +200,102 @@ public final class ThumbnailDiskStore: @unchecked Sendable {
             sourcePath: path,
             at: Date()
         )
-        persistLocked()
-        readsSinceFlush = 0
+        pendingWrites += 1
+        let force = policy.shouldFlushNow(pendingWrites: pendingWrites)
         lock.unlock()
-        let files = FileManager.default
-        for name in doomed where name != fileName {
-            try? files.removeItem(at: directory.appendingPathComponent(name))
-        }
+        removeFiles(doomed, except: fileName)
+        scheduleFlush(force: force)
     }
 
     public func remove(path: String) {
         lock.lock()
         let names = index.removeSource(path)
-        if !names.isEmpty { persistLocked() }
+        if !names.isEmpty {
+            pendingWrites += 1
+        }
+        let force = !names.isEmpty && policy.shouldFlushNow(pendingWrites: pendingWrites)
         lock.unlock()
         guard !names.isEmpty else { return }
-        let files = FileManager.default
-        for name in names {
-            try? files.removeItem(at: directory.appendingPathComponent(name))
-        }
+        removeFiles(names)
+        scheduleFlush(force: force)
     }
 
     private func invalidate(key: String) {
         lock.lock()
         let fileName = index.remove(key: key)
-        if fileName != nil { persistLocked() }
+        if fileName != nil {
+            pendingWrites += 1
+        }
+        let force = fileName != nil && policy.shouldFlushNow(pendingWrites: pendingWrites)
         lock.unlock()
-        if let fileName {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(fileName))
+        guard let fileName else { return }
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent(fileName))
+        scheduleFlush(force: force)
+    }
+
+    /// 立即把当前索引写盘。退出前和测试里直接调用。
+    public func flush() {
+        scheduler.cancel()
+        persistLock.lock()
+        lock.lock()
+        let snapshot = index
+        let dirty = pendingWrites > 0 || accessDirty
+        pendingWrites = 0
+        accessDirty = false
+        readsSinceFlush = 0
+        immediateFlushScheduled = false
+        lock.unlock()
+        if dirty {
+            persist(snapshot)
+        }
+        persistLock.unlock()
+        if dirty {
+            // 落盘期间若又发生变更，再安排一次空闲合并写。
+            scheduleFlush(force: false)
         }
     }
 
-    public func flush() {
+    /// 安排一次合并写。`force` 表示达到阈值立即写，否则等空闲 debounce。
+    private func scheduleFlush(force: Bool) {
         lock.lock()
-        defer { lock.unlock() }
-        persistLocked()
-        readsSinceFlush = 0
+        guard pendingWrites > 0 || accessDirty else {
+            lock.unlock()
+            return
+        }
+        if force {
+            guard !immediateFlushScheduled else {
+                lock.unlock()
+                return
+            }
+            immediateFlushScheduled = true
+            lock.unlock()
+            schedule(after: 0)
+        } else {
+            // debounce：每次内容变更都从当前时刻重新计时。
+            immediateFlushScheduled = false
+            lock.unlock()
+            schedule(after: policy.idleFlushInterval)
+        }
+    }
+
+    private func schedule(after seconds: TimeInterval) {
+        scheduler.schedule(after: seconds) { [weak self] in
+            self?.performScheduledFlush()
+        }
+    }
+
+    private func performScheduledFlush() {
+        lock.lock()
+        immediateFlushScheduled = false
+        lock.unlock()
+        flush()
+    }
+
+    private func removeFiles(_ names: [String], except protected: String? = nil) {
+        let files = FileManager.default
+        for name in names where name != protected {
+            try? files.removeItem(at: directory.appendingPathComponent(name))
+        }
     }
 
     private func reconcileLocked() {
@@ -224,11 +313,11 @@ public final class ThumbnailDiskStore: @unchecked Sendable {
         for name in existing where name != Self.indexName && !known.contains(name) {
             try? files.removeItem(at: directory.appendingPathComponent(name))
         }
-        if changed { persistLocked() }
+        if changed { persist(index) }
     }
 
-    private func persistLocked() {
-        guard let data = try? JSONEncoder().encode(index) else { return }
+    private func persist(_ snapshot: ThumbnailDiskIndex) {
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
         try? data.write(to: indexURL, options: .atomic)
     }
 }

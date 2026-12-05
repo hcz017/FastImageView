@@ -39,11 +39,11 @@ public final class DispatchFolderWatch: FolderWatching, @unchecked Sendable {
 }
 
 enum FileIdentity {
-    static func byPath(_ files: [ImageFile]) -> [String: String] {
+    static func byName(_ files: [ImageFile]) -> [String: String] {
         var map: [String: String] = [:]
         for file in files {
             guard let token = token(for: file.url) else { continue }
-            map[file.url.standardizedFileURL.path] = token
+            map[file.filename] = token
         }
         return map
     }

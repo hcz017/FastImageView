@@ -2,6 +2,10 @@ import XCTest
 @testable import FastImageViewCore
 
 final class FolderScannerTests: XCTestCase {
+    private struct LegacyScanner: FolderScanning {
+        func scan(folder: URL) throws -> [ImageFile] { [] }
+    }
+
     func testScansOnlyCurrentLevelImagesInNaturalOrder() throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -32,5 +36,25 @@ final class FolderScannerTests: XCTestCase {
         XCTAssertEqual(file.format, .heic)
         XCTAssertEqual(file.iCloudState, .notCloud)
         XCTAssertNil(FolderScanner.file(url: root.appendingPathComponent("notes.txt")))
+    }
+
+    func testScanWithIdentityReturnsATokenForEachImage() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data().write(to: root.appendingPathComponent("a.jpg"))
+        try Data().write(to: root.appendingPathComponent("b.png"))
+
+        let scan = try FolderScanner().scanWithIdentity(folder: root)
+        XCTAssertEqual(scan.files.map(\.filename), ["a.jpg", "b.png"])
+        for file in scan.files {
+            XCTAssertNotNil(scan.identityByName[file.filename])
+        }
+    }
+
+    func testLegacyScannerDefaultIdentityIsEmpty() throws {
+        let scan = try LegacyScanner().scanWithIdentity(folder: URL(fileURLWithPath: "/tmp"))
+        XCTAssertTrue(scan.files.isEmpty)
+        XCTAssertTrue(scan.identityByName.isEmpty)
     }
 }

@@ -8,6 +8,9 @@ public enum ViewerFit: Equatable, Sendable {
 public enum PreviewMaxPixel {
     public static let thumbnail = 400
     public static let rawActualCap = 16384
+    /// 适合窗口的大图只解到这个长边（屏幕通常比这个更大）。
+    /// 参考 sift：浏览时用约 2K 的 screen rendition，缩放后才解全尺寸。
+    public static let fitCap = 2560
 
     public static func viewer(fit: ViewerFit, screenLongEdge: Int, isRaw: Bool) -> Int {
         let _ = isRaw
@@ -17,7 +20,7 @@ public enum PreviewMaxPixel {
     public static func viewer(zoom: ViewerZoom, screenLongEdge: Int) -> Int {
         switch zoom {
         case .fit:
-            return screenLongEdge
+            return min(max(screenLongEdge, 1), fitCap)
         case .actual, .multiple:
             return rawActualCap
         }
