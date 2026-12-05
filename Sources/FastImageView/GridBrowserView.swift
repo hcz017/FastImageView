@@ -28,6 +28,45 @@ final class GridZoomController {
     }
 }
 
+// MARK: - 图片显示模式
+
+/// 网格图片显示模式（原比例 / 占满单格），会写入 UserDefaults。
+@MainActor
+@Observable
+final class GridImageDisplayController {
+    /// 当前模式，切换后立即持久化。
+    private(set) var mode: GridImageDisplay
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        mode = GridImageDisplay(defaults: defaults)
+    }
+
+    /// 在「原比例」和「占满单格」之间切换。
+    func toggle() {
+        mode = mode.toggled
+        mode.save(to: defaults)
+    }
+}
+
+/// 工具栏与辅助功能用的中文名称和图标。
+extension GridImageDisplay {
+    var title: String {
+        switch self {
+        case .original: return "原比例"
+        case .fillSquare: return "占满单格"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .original: return "aspectratio"
+        case .fillSquare: return "square.fill"
+        }
+    }
+}
+
 // MARK: - 网格
 
 /// 缩略图网格。格子宽度来自 `GridZoomController`，视图本身不决定列数。
@@ -35,6 +74,7 @@ struct GridBrowserView: View {
     @Environment(\.appTheme) private var theme
     @Bindable var model: BrowserModel
     var zoom: GridZoomController
+    var display: GridImageDisplayController
     var makeMenu: (ImageFile) -> NSMenu
 
     var body: some View {
@@ -61,6 +101,7 @@ struct GridBrowserView: View {
                     ZoomGridContent(
                         model: model,
                         files: model.catalog.filtered,
+                        displayMode: display.mode,
                         width: GridZoom.restingWidth(
                             columns: zoom.columns,
                             availableWidth: available,
@@ -102,6 +143,7 @@ private struct ZoomGridContent: View {
     @Bindable var model: BrowserModel
     /// 由外层算好再传进来，避免每次重排都重新过滤整个目录。
     let files: [ImageFile]
+    let displayMode: GridImageDisplay
     let width: Double
     let availableWidth: Double
     let spacing: Double
@@ -119,6 +161,7 @@ private struct ZoomGridContent: View {
                 GridCell(
                     model: model,
                     file: file,
+                    displayMode: displayMode,
                     gridColumns: columns,
                     showsFormatBadge: showsFormatBadge,
                     makeMenu: { makeMenu(file) }
@@ -137,6 +180,7 @@ private struct GridCell: View {
     @Environment(\.appTheme) private var theme
     @Bindable var model: BrowserModel
     let file: ImageFile
+    var displayMode: GridImageDisplay
     var gridColumns: Int
     var showsFormatBadge: Bool
     var makeMenu: () -> NSMenu
@@ -147,8 +191,7 @@ private struct GridCell: View {
         VStack(spacing: theme.spacingSM) {
             ZStack {
                 theme.thumbnailPlaceholder
-                GridThumbnail(model: model, file: file)
-                    .scaledToFit()
+                GridThumbnail(model: model, file: file, fillsCell: displayMode.fillsCell)
             }
             .aspectRatio(theme.tileAspectRatio, contentMode: .fit)
             .frame(maxWidth: .infinity)
@@ -254,15 +297,15 @@ private struct GridCell: View {
 private struct GridThumbnail: View {
     @Bindable var model: BrowserModel
     let file: ImageFile
+    /// 是否裁剪填满格子（占满单格模式）。
+    let fillsCell: Bool
 
     var body: some View {
         let _ = model.renderGeneration
         if file.iCloudState == .notDownloaded {
             label(model.isCloudDownloading(file.url) ? "下载中…" : "未下载")
         } else if let image = model.cachedThumbnail(file) {
-            Image(decorative: image, scale: 1)
-                .resizable()
-                .scaledToFit()
+            AnimatedGridThumbnail(image: image, fillsCell: fillsCell)
         } else if model.failed(file.url) {
             label("无法打开")
                 .onAppear { model.noteUnavailable(file.url) }
@@ -278,6 +321,43 @@ private struct GridThumbnail: View {
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 在「原比例」（完整显示，可能留白）和「占满单格」（裁剪填满）之间做几何过渡。
+/// 图片从适应正方形缩放到填满正方形，可见区域随之从图片自身比例平滑过渡到 1:1。
+/// 格子本身始终是正方形，过渡期间不会推动下一行。
+private struct AnimatedGridThumbnail: View {
+    @Environment(\.appTheme) private var theme
+    let image: CGImage
+    let fillsCell: Bool
+    @State private var fillProgress: CGFloat
+
+    init(image: CGImage, fillsCell: Bool) {
+        self.image = image
+        self.fillsCell = fillsCell
+        _fillProgress = State(initialValue: fillsCell ? 1 : 0)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let side = min(geo.size.width, geo.size.height)
+            let imageWidth = max(CGFloat(image.width), 1)
+            let imageHeight = max(CGFloat(image.height), 1)
+            let fitScale = min(side / imageWidth, side / imageHeight)
+            let fillScale = max(side / imageWidth, side / imageHeight)
+            let scale = fitScale + (fillScale - fitScale) * fillProgress
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .frame(width: imageWidth * scale, height: imageHeight * scale)
+                .position(x: geo.size.width / 2, y: geo.size.height / 2)
+        }
+        .clipped()
+        .onChange(of: fillsCell) { _, fills in
+            withAnimation(theme.animationTileMorph) {
+                fillProgress = fills ? 1 : 0
+            }
+        }
     }
 }
 

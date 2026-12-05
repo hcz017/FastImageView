@@ -18,7 +18,8 @@ struct AppTheme {
 
     // MARK: 网格
     /// 默认档位见 `GridColumnCount`。每行张数固定，左右留白相同。
-    let tileAspectRatio: CGFloat = 4.0 / 3.0
+    /// 图片区固定为正方形，两种显示模式只切换图片的填充方式，切换时格子高度不变。
+    let tileAspectRatio: CGFloat = 1
     let gridSpacing: CGFloat = 12
 
     // MARK: 搜索框
@@ -60,6 +61,8 @@ struct AppTheme {
     // MARK: 动效（视图统一引用，不写字面量时长）
     let animationFast = Animation.easeOut(duration: 0.15)
     let animationMedium = Animation.easeOut(duration: 0.2)
+    /// 缩略图在「原比例」与「占满单格」之间形变。
+    let animationTileMorph = Animation.easeInOut(duration: 0.22)
 
     // MARK: 缩略图卡片
     /// 常驻 hairline 内描边，白色/浅色图片在背景上也有边界。

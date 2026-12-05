@@ -15,6 +15,8 @@ struct ContentView: View {
     @State private var comparePanOrigin: ImagePan?
     /// 网格缩放的唯一状态来源，工具栏加减号改它。
     @State private var gridZoom = GridZoomController()
+    /// 网格图片显示模式（原比例 / 占满单格），工具栏切换。
+    @State private var gridDisplay = GridImageDisplayController()
     @State private var pendingSearchFocus = false
     @State private var formatMenuPresented = false
     @State private var ratingMenuPresented = false
@@ -36,7 +38,12 @@ struct ContentView: View {
                     empty
                 }
             case .grid:
-                GridBrowserView(model: model, zoom: gridZoom, makeMenu: { makeContextMenu(for: $0) })
+                GridBrowserView(
+                    model: model,
+                    zoom: gridZoom,
+                    display: gridDisplay,
+                    makeMenu: { makeContextMenu(for: $0) }
+                )
                     .searchable(text: keyword, placement: .toolbar, prompt: "搜索")
                     .background {
                         SearchFieldWidthSetter(
@@ -95,6 +102,7 @@ struct ContentView: View {
                 ToolbarGroupBreak()
                 ToolbarItemGroup(placement: .primaryAction) {
                     compareButton
+                    imageDisplayButton
                     if model.catalog.selectedFile != nil {
                         shareButton
                         trashButton
@@ -701,6 +709,20 @@ struct ContentView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("缩略图大小")
+    }
+
+    /// 图片显示模式切换：原比例（完整显示）↔ 占满单格（裁剪填满）。
+    private var imageDisplayButton: some View {
+        let mode = gridDisplay.mode
+        return Button {
+            gridDisplay.toggle()
+        } label: {
+            Label(mode.title, systemImage: mode.systemImage)
+        }
+        .labelStyle(.iconOnly)
+        .help(mode.fillsCell ? "图片显示：占满单格（裁剪填满），点击切回原比例" : "图片显示：原比例（完整显示），点击切换为占满单格")
+        .accessibilityLabel("图片显示模式")
+        .accessibilityValue(mode.title)
     }
 
     private var trashHelp: String {
