@@ -22,6 +22,7 @@ struct UpdatePanel: View {
             alignment: .topLeading
         )
         .interactiveDismissDisabled(updates.isBusy)
+        .background(UpdateSheetWindowConfigurator())
     }
 
     private var title: String {
@@ -117,6 +118,21 @@ struct UpdatePanel: View {
             case .idle, .checking:
                 Spacer()
             }
+        }
+    }
+}
+
+/// 更新面板是模态 sheet，AppKit 默认会阻止应用退出。
+/// 安装更新需要退出当前进程，这里把 sheet 所在窗口的退出限制关掉。
+private struct UpdateSheetWindowConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { WindowReader() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class WindowReader: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.preventsApplicationTerminationWhenModal = false
         }
     }
 }

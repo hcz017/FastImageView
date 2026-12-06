@@ -79,6 +79,11 @@ final class SystemUpdateInstaller: UpdateInstalling {
         }
 
         await MainActor.run {
+            // 更新面板是模态 sheet，AppKit 默认会阻止应用退出，导致辅助脚本一直等待。
+            // 安装阶段必须退出当前进程，这里显式放开限制。
+            for window in NSApp.windows {
+                window.preventsApplicationTerminationWhenModal = false
+            }
             NSApp.terminate(nil)
         }
     }
@@ -120,7 +125,17 @@ final class SystemUpdateInstaller: UpdateInstalling {
         SOURCE=\(shellQuote(source))
         CLEANUP=\(shellQuote(cleanup))
 
-        while /bin/kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
+        # 等待当前 App 退出。模态 sheet 可能拦住退出，最多等 10 秒后强制结束，
+        # 避免更新脚本无限等待。
+        WAITED=0
+        while /bin/kill -0 "$PID" 2>/dev/null; do
+          sleep 0.3
+          WAITED=$((WAITED + 1))
+          if [ "$WAITED" -ge 34 ]; then
+            /bin/kill -9 "$PID" 2>/dev/null || true
+            break
+          fi
+        done
         /bin/rm -rf "$STAGE" "$OLD"
         if /usr/bin/ditto "$SOURCE" "$STAGE"; then
           if /bin/mv "$DEST" "$OLD"; then
