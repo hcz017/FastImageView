@@ -18,6 +18,9 @@ echo "==> 组装 $APP_NAME.app"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 cp ".build/release/$APP_NAME" "$BUNDLE/Contents/MacOS/$APP_NAME"
 
+echo "==> strip 调试符号"
+strip "$BUNDLE/Contents/MacOS/$APP_NAME"
+
 # Always take Support/Info.plist so CFBundleDocumentTypes stay registered for Finder “Open With”.
 PLIST_SRC="$ROOT/Support/Info.plist"
 if [ ! -f "$PLIST_SRC" ]; then
