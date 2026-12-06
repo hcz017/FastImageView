@@ -62,7 +62,7 @@ extension GridImageDisplay {
     var systemImage: String {
         switch self {
         case .original: return "aspectratio"
-        case .fillSquare: return "square.fill"
+        case .fillSquare: return "square"
         }
     }
 }
