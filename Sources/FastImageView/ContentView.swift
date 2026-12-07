@@ -22,6 +22,8 @@ struct ContentView: View {
     @State private var ratingMenuPresented = false
     @State private var sortMenuPresented = false
     @State private var captureSummary = ""
+    /// 已读取过的拍摄信息，切换图片时先取缓存，避免信息面板先消失再出现。
+    @State private var captureSummaryCache: [ImageMetadataKey: String] = [:]
     @State private var showCaptureInfo = false
     @StateObject private var ratingFeedback = RatingFeedbackModel()
     @State private var gifStarted = Date()
@@ -195,6 +197,9 @@ struct ContentView: View {
                 ratingMenuPresented = false
                 sortMenuPresented = false
                 NSApp.keyWindow?.makeFirstResponder(nil)
+            }
+            if mode != .viewer {
+                captureSummary = ""
             }
         }
         .background {
@@ -1100,7 +1105,11 @@ struct ContentView: View {
             }
             .onChange(of: file.url) { _, _ in
                 panOrigin = nil
-                captureSummary = ""
+                // 命中缓存则立即替换；未命中时先保留上一张的内容，等新内容读完再更新，
+                // 避免面板先隐藏再出现造成闪烁。
+                if let cached = captureSummaryCache[ImageMetadataKey(url: file.url, modified: file.modificationDate)] {
+                    captureSummary = cached
+                }
                 gifStarted = Date()
                 ratingFeedback.dismiss()
                 if let image = model.cachedViewerImage(file) {
@@ -1332,9 +1341,15 @@ struct ContentView: View {
         } else {
             gifClip.clear()
         }
+        let key = ImageMetadataKey(url: url, modified: file.modificationDate)
+        if let cached = captureSummaryCache[key] {
+            captureSummary = cached
+            return
+        }
         let summary = await Task.detached(priority: .utility) {
             CaptureInfoReader.load(url: url).summary
         }.value
+        captureSummaryCache[key] = summary
         guard file.url == url else { return }
         captureSummary = summary
     }
