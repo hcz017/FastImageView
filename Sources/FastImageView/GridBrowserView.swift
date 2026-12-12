@@ -305,7 +305,7 @@ private struct GridThumbnail: View {
         if file.iCloudState == .notDownloaded {
             label(model.isCloudDownloading(file.url) ? "下载中…" : "未下载")
         } else if let image = model.cachedThumbnail(file) {
-            AnimatedGridThumbnail(image: image, fillsCell: fillsCell)
+            AnimatedGridThumbnail(image: image, fillsCell: fillsCell, url: file.url)
         } else if model.failed(file.url) {
             label("无法打开")
                 .onAppear { model.noteUnavailable(file.url) }
@@ -331,11 +331,13 @@ private struct AnimatedGridThumbnail: View {
     @Environment(\.appTheme) private var theme
     let image: CGImage
     let fillsCell: Bool
+    let url: URL
     @State private var fillProgress: CGFloat
 
-    init(image: CGImage, fillsCell: Bool) {
+    init(image: CGImage, fillsCell: Bool, url: URL) {
         self.image = image
         self.fillsCell = fillsCell
+        self.url = url
         _fillProgress = State(initialValue: fillsCell ? 1 : 0)
     }
 
@@ -347,10 +349,22 @@ private struct AnimatedGridThumbnail: View {
             let fitScale = min(side / imageWidth, side / imageHeight)
             let fillScale = max(side / imageWidth, side / imageHeight)
             let scale = fitScale + (fillScale - fitScale) * fillProgress
+            let displaySize = CGSize(width: imageWidth * scale, height: imageHeight * scale)
+            // 占满单格时图片被裁剪，可见区域就是格子本身；原比例时取实际显示区域。
+            let box = geo.frame(in: .named(HeroTransitionSpace.name))
+            let visibleRect = fillsCell
+                ? box
+                : CGRect(
+                    x: box.midX - displaySize.width / 2,
+                    y: box.midY - displaySize.height / 2,
+                    width: displaySize.width,
+                    height: displaySize.height
+                )
             Image(decorative: image, scale: 1)
                 .resizable()
-                .frame(width: imageWidth * scale, height: imageHeight * scale)
+                .frame(width: displaySize.width, height: displaySize.height)
                 .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                .preference(key: GridImageFramePreferenceKey.self, value: [url: visibleRect])
         }
         .clipped()
         .onChange(of: fillsCell) { _, fills in

@@ -58,6 +58,12 @@ struct AppTheme {
     let updatePanelWidth: CGFloat = 460
     let updatePanelHeight: CGFloat = 360
 
+    // MARK: 网格 ↔ 大图过渡
+    /// 进入 / 退出大图的过渡时长。
+    let heroDuration: TimeInterval = 0.2
+    /// 起步即有明显位移，尾部柔和收住，避免 ease-in-out 的启动迟滞感。
+    var animationHero: Animation { .easeOut(duration: heroDuration) }
+
     // MARK: 动效（视图统一引用，不写字面量时长）
     let animationFast = Animation.easeOut(duration: 0.15)
     let animationMedium = Animation.easeOut(duration: 0.2)

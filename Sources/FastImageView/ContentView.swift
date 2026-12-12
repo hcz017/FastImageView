@@ -30,7 +30,64 @@ struct ContentView: View {
     @StateObject private var gifClip = GIFClip()
     @StateObject private var toasts = ToastModel()
 
+    // MARK: 网格 ↔ 大图过渡
+    /// 根内容区域尺寸，用于计算大图中图片的最终位置。
+    @State private var contentSize = CGSize.zero
+    /// 网格缩略图可见区域（根坐标空间）。进入大图后清空，返回时重新填充。
+    @State private var gridImageFrames: [URL: CGRect] = [:]
+    /// 大图当前显示区域（根坐标空间），随缩放、平移更新。
+    @State private var viewerImageRect: CGRect?
+    @State private var hero: HeroTransition?
+    @State private var heroProgress: CGFloat = 0
+    @State private var heroOpacity: Double = 1
+    @State private var heroToken = UUID()
+    @State private var isTransitioning = false
+    /// 进入大图时先隐藏真实图片，等过渡结束再显示，避免重影。
+    @State private var viewerImageHidden = false
+    /// 退出大图时用同一块画布盖住网格，等目标格子布局稳定后再淡出。
+    @State private var exitCoverOpacity: Double = 0
+    @State private var pendingExit: PendingExit?
+
+    private struct PendingExit {
+        let url: URL
+        let token: UUID
+    }
+
     var body: some View {
+        interactiveContent
+            .alert("无法完成操作", isPresented: errorPresented) {
+                Button("好") { model.statusMessage = nil }
+            } message: {
+                Text(model.statusMessage ?? "")
+            }
+    }
+
+    /// 根内容、窗口外观与过渡图层。
+    private var presentedContent: some View {
+        mainContent
+            .frame(minWidth: 720, minHeight: 480)
+            .coordinateSpace(name: HeroTransitionSpace.name)
+            .background { contentSizeReader }
+            .onPreferenceChange(GridImageFramePreferenceKey.self) { frames in
+                // 大图模式下网格已卸载，忽略此时清空 / 延迟到达的数值。
+                guard model.mode == .grid else { return }
+                let visible = frames.filter { $0.value.width > 0 && $0.value.height > 0 }
+                gridImageFrames = visible
+            }
+            .navigationTitle(windowTitle)
+            .navigationSubtitle(toolbarSubtitle)
+            .toolbar { browserToolbar }
+            .overlay(alignment: .bottom) {
+                toastView
+            }
+            .overlay {
+                transitionLayer
+            }
+            .animation(.easeOut(duration: 0.18), value: toasts.current?.id)
+    }
+
+    @ViewBuilder
+    private var mainContent: some View {
         VStack(spacing: 0) {
             switch model.mode {
             case .noFolder:
@@ -61,166 +118,407 @@ struct ContentView: View {
                 compareView
             }
         }
-        .frame(minWidth: 720, minHeight: 480)
-        .navigationTitle(windowTitle)
-        .navigationSubtitle(toolbarSubtitle)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigation) {
-                if model.mode == .viewer || model.mode == .compare {
-                    Button {
-                        if model.mode == .compare {
-                            model.closeCompare()
-                        } else if model.canReturnToCompare {
-                            model.returnToCompare(screenLongEdge: screenLongEdge())
-                        } else {
-                            model.closeViewer()
-                        }
-                    } label: {
-                        Label("返回", systemImage: "chevron.backward")
+    }
+
+    @ToolbarContentBuilder
+    private var browserToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            if model.mode == .viewer || model.mode == .compare {
+                Button {
+                    guard !isTransitioning else { return }
+                    if model.mode == .compare {
+                        model.closeCompare()
+                    } else if model.canReturnToCompare {
+                        model.returnToCompare(screenLongEdge: screenLongEdge())
+                    } else {
+                        model.closeViewer()
                     }
-                    .labelStyle(.iconOnly)
-                    .help("返回 (Esc)")
-                    .accessibilityLabel("返回")
-                } else {
-                    Button {
-                        chooseFolder(model)
-                    } label: {
-                        Label("打开", systemImage: "folder")
-                    }
-                    .labelStyle(.titleAndIcon)
-                    .help("打开文件夹 (⌘O)")
+                } label: {
+                    Label("返回", systemImage: "chevron.backward")
                 }
+                .labelStyle(.iconOnly)
+                .help("返回 (Esc)")
+                .accessibilityLabel("返回")
+                .disabled(isTransitioning)
+            } else {
+                Button {
+                    chooseFolder(model)
+                } label: {
+                    Label("打开", systemImage: "folder")
+                }
+                .labelStyle(.titleAndIcon)
+                .help("打开文件夹 (⌘O)")
             }
-            if model.mode == .grid {
-                ToolbarItem(placement: .primaryAction) {
-                    thumbnailScaleControl
-                }
-                ToolbarGroupBreak()
-                ToolbarItemGroup(placement: .primaryAction) {
-                    formatMenu
-                    ratingMenu
-                    sortMenu
-                }
-                ToolbarGroupBreak()
-                ToolbarItemGroup(placement: .primaryAction) {
-                    compareButton
-                    imageDisplayButton
-                    if model.catalog.selectedFile != nil {
-                        shareButton
-                        trashButton
-                    }
-                }
-                if model.isScanning {
-                    ToolbarGroupBreak()
-                    ToolbarItem(placement: .primaryAction) {
-                        scanningIndicator
-                    }
-                }
+        }
+        if model.mode == .grid {
+            ToolbarItem(placement: .primaryAction) {
+                thumbnailScaleControl
             }
-            if model.mode == .viewer, model.catalog.selectedFile != nil {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    viewerToolbarItems
-                }
-                ToolbarGroupBreak()
-                ToolbarItemGroup(placement: .primaryAction) {
-                    captureInfoButton
+            ToolbarGroupBreak()
+            ToolbarItemGroup(placement: .primaryAction) {
+                formatMenu
+                ratingMenu
+                sortMenu
+            }
+            ToolbarGroupBreak()
+            ToolbarItemGroup(placement: .primaryAction) {
+                compareButton
+                imageDisplayButton
+                if model.catalog.selectedFile != nil {
                     shareButton
                     trashButton
                 }
             }
-            if model.mode == .compare, !model.compareFiles.isEmpty {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    compareToolbarItems
+            if model.isScanning {
+                ToolbarGroupBreak()
+                ToolbarItem(placement: .primaryAction) {
+                    scanningIndicator
                 }
             }
         }
-        .overlay(alignment: .bottom) {
-            toastView
-        }
-        .animation(.easeOut(duration: 0.18), value: toasts.current?.id)
-        .onChange(of: model.folderURL) { _, _ in
-            toasts.dismiss()
-            retainedViewerImage = nil
-        }
-        .onChange(of: model.listingRevision) { _, _ in
-            toasts.show("列表已更新", canUndo: false)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .undoTrashRequested)) { _ in
-            toasts.undo(in: model)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .copyImageRequested)) { _ in
-            copyPrimaryImage()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .copyPathsRequested)) { _ in
-            copySelectionPaths()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .shareRequested)) { _ in
-            shareCurrent()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .focusSearchRequested)) { _ in
-            focusSearch()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .toggleCaptureInfoRequested)) { _ in
-            showCaptureInfo.toggle()
-        }
-        .onChange(of: model.mode) { _, mode in
-            guard pendingSearchFocus, mode == .grid else { return }
-            pendingSearchFocus = false
-            DispatchQueue.main.async { focusSearchField() }
-        }
-        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
-            guard providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-                return false
+        if model.mode == .viewer, model.catalog.selectedFile != nil {
+            ToolbarItemGroup(placement: .primaryAction) {
+                viewerToolbarItems
             }
-            Task { @MainActor in
-                let urls = await FileDrop.load(providers)
-                model.openDropped(urls, screenLongEdge: screenLongEdge())
-            }
-            return true
-        }
-        .overlay {
-            if dropTargeted {
-                RoundedRectangle(cornerRadius: theme.radiusLarge)
-                    .strokeBorder(theme.selectionStroke, lineWidth: theme.selectionStrokeWidth)
-                    .background(theme.selectionFill)
-                    .overlay {
-                        Text("松开以打开")
-                            .font(.title3.weight(.semibold))
-                    }
-                    .padding(theme.spacingSM)
-                    .allowsHitTesting(false)
+            ToolbarGroupBreak()
+            ToolbarItemGroup(placement: .primaryAction) {
+                captureInfoButton
+                shareButton
+                trashButton
             }
         }
-        .onChange(of: model.mode) { _, mode in
-            if mode != .grid {
-                formatMenuPresented = false
-                ratingMenuPresented = false
-                sortMenuPresented = false
-                NSApp.keyWindow?.makeFirstResponder(nil)
-            }
-            if mode != .viewer {
-                captureSummary = ""
+        if model.mode == .compare, !model.compareFiles.isEmpty {
+            ToolbarItemGroup(placement: .primaryAction) {
+                compareToolbarItems
             }
         }
-        .background {
-            EventMonitor(
-                scroll: $scroll,
-                model: model,
-                toasts: toasts,
-                ratingFeedback: ratingFeedback,
-                gridZoom: gridZoom,
-                filterMenuPresented: formatMenuPresented || ratingMenuPresented
-            )
-        }
-        .alert("无法完成操作", isPresented: errorPresented) {
-            Button("好") { model.statusMessage = nil }
-        } message: {
-            Text(model.statusMessage ?? "")
-        }
+    }
+
+    /// 事件监听与过渡状态驱动。
+    private var interactiveContent: some View {
+        presentedContent
+            .onChange(of: model.mode) { oldMode, newMode in
+                handleModeTransition(from: oldMode, to: newMode)
+            }
+            .onChange(of: gridImageFrames) { _, _ in
+                if let pendingExit {
+                    startExitAnimationIfPossible(pendingExit)
+                }
+            }
+            .onChange(of: model.folderURL) { _, _ in
+                toasts.dismiss()
+                retainedViewerImage = nil
+            }
+            .onChange(of: model.listingRevision) { _, _ in
+                toasts.show("列表已更新", canUndo: false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .undoTrashRequested)) { _ in
+                toasts.undo(in: model)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .copyImageRequested)) { _ in
+                copyPrimaryImage()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .copyPathsRequested)) { _ in
+                copySelectionPaths()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .shareRequested)) { _ in
+                shareCurrent()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .focusSearchRequested)) { _ in
+                focusSearch()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .toggleCaptureInfoRequested)) { _ in
+                showCaptureInfo.toggle()
+            }
+            .onChange(of: model.mode) { _, mode in
+                guard pendingSearchFocus, mode == .grid else { return }
+                pendingSearchFocus = false
+                DispatchQueue.main.async { focusSearchField() }
+            }
+            .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+                guard providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+                    return false
+                }
+                Task { @MainActor in
+                    let urls = await FileDrop.load(providers)
+                    model.openDropped(urls, screenLongEdge: screenLongEdge())
+                }
+                return true
+            }
+            .overlay {
+                if dropTargeted {
+                    RoundedRectangle(cornerRadius: theme.radiusLarge)
+                        .strokeBorder(theme.selectionStroke, lineWidth: theme.selectionStrokeWidth)
+                        .background(theme.selectionFill)
+                        .overlay {
+                            Text("松开以打开")
+                                .font(.title3.weight(.semibold))
+                        }
+                        .padding(theme.spacingSM)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onChange(of: model.mode) { _, mode in
+                if mode != .grid {
+                    formatMenuPresented = false
+                    ratingMenuPresented = false
+                    sortMenuPresented = false
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                }
+                if mode != .viewer {
+                    captureSummary = ""
+                }
+            }
+            .background {
+                EventMonitor(
+                    scroll: $scroll,
+                    model: model,
+                    toasts: toasts,
+                    ratingFeedback: ratingFeedback,
+                    gridZoom: gridZoom,
+                    filterMenuPresented: formatMenuPresented || ratingMenuPresented,
+                    isTransitioning: isTransitioning
+                )
+            }
     }
 
     private var errorPresented: Binding<Bool> {
         Binding(get: { model.statusMessage != nil }, set: { if !$0 { model.statusMessage = nil } })
+    }
+
+    // MARK: - 网格 ↔ 大图过渡
+
+    /// 记录根内容区域尺寸，过渡终点按同一视口计算，避免与工具栏 / 窗口尺寸偏差。
+    private var contentSizeReader: some View {
+        GeometryReader { geo in
+            Color.clear
+                .onAppear { contentSize = geo.size }
+                .onChange(of: geo.size) { _, size in contentSize = size }
+        }
+    }
+
+    private var transitionLayer: some View {
+        ZStack {
+            if exitCoverOpacity > 0 {
+                theme.viewerCanvas
+                    .opacity(exitCoverOpacity)
+                    .allowsHitTesting(false)
+            }
+            if let hero {
+                heroLayer(hero)
+                    .opacity(heroOpacity)
+            }
+            if isTransitioning {
+                // 过渡期间拦住网格点击与双击，避免连续切换打乱动画状态。
+                Color.clear
+                    .contentShape(Rectangle())
+            }
+        }
+    }
+
+    private func heroLayer(_ hero: HeroTransition) -> some View {
+        let rect = interpolatedRect(hero.startRect, hero.endRect, progress: heroProgress)
+        let corner = hero.phase == .entering
+            ? theme.radiusSmall * (1 - heroProgress)
+            : theme.radiusSmall * heroProgress
+        return Image(decorative: hero.image, scale: 1)
+            .resizable()
+            .interpolation(.high)
+            .scaledToFill()
+            .frame(width: max(rect.width, 1), height: max(rect.height, 1))
+            .clipShape(RoundedRectangle(cornerRadius: max(corner, 0), style: .continuous))
+            .position(x: rect.midX, y: rect.midY)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private func interpolatedRect(_ start: CGRect, _ end: CGRect, progress: CGFloat) -> CGRect {
+        let t = min(max(progress, 0), 1)
+        return CGRect(
+            x: start.minX + (end.minX - start.minX) * t,
+            y: start.minY + (end.minY - start.minY) * t,
+            width: start.width + (end.width - start.width) * t,
+            height: start.height + (end.height - start.height) * t
+        )
+    }
+
+    private func handleModeTransition(from oldMode: BrowserMode, to newMode: BrowserMode) {
+        switch (oldMode, newMode) {
+        case (.grid, .viewer):
+            beginEnterTransition()
+        case (.viewer, .grid):
+            beginExitTransition()
+        default:
+            break
+        }
+    }
+
+    private func beginEnterTransition() {
+        let file = model.catalog.selectedFile
+        let sourceFrame = file.flatMap { gridImageFrames[$0.url] }
+        // 网格即将卸载；无论是否播放动画，都先清掉旧坐标，退出时只认新布局。
+        gridImageFrames = [:]
+
+        guard !isTransitioning,
+              let file,
+              let frame = sourceFrame,
+              frame.width > 0, frame.height > 0,
+              let image = heroImage(for: file),
+              contentSize.width > 0, contentSize.height > 0 else { return }
+
+        let token = UUID()
+        heroToken = token
+        isTransitioning = true
+        viewerImageHidden = true
+        heroOpacity = 1
+        exitCoverOpacity = 0
+        pendingExit = nil
+        hero = HeroTransition(
+            phase: .entering,
+            image: image,
+            startRect: frame,
+            endRect: viewerFitRect(for: image),
+            token: token
+        )
+        heroProgress = 0
+        DispatchQueue.main.async {
+            guard heroToken == token else { return }
+            withAnimation(theme.animationHero) {
+                heroProgress = 1
+            }
+        }
+        scheduleHeroCompletion(token: token)
+    }
+
+    private func beginExitTransition() {
+        guard !isTransitioning,
+              let file = model.catalog.selectedFile,
+              model.catalog.index(of: file.url) != nil,
+              let start = viewerImageRect,
+              start.width > 1, start.height > 1,
+              start.minX.isFinite, start.minY.isFinite,
+              let image = heroImage(for: file) else { return }
+
+        let token = UUID()
+        heroToken = token
+        isTransitioning = true
+        viewerImageHidden = false
+        heroOpacity = 1
+        exitCoverOpacity = 1
+        let pending = PendingExit(url: file.url, token: token)
+        pendingExit = pending
+        hero = HeroTransition(
+            phase: .exiting,
+            image: image,
+            startRect: start,
+            endRect: start,
+            token: token
+        )
+        heroProgress = 0
+        // 网格可能在同一帧内已经重建，先试一次；否则等 preference 回调。
+        startExitAnimationIfPossible(pending)
+        scheduleExitTimeout(token: token)
+    }
+
+    private func startExitAnimationIfPossible(_ pending: PendingExit) {
+        guard pending.token == heroToken,
+              pendingExit?.token == pending.token else { return }
+        // 等一帧：网格重建后的 revealSelection 滚动与偏好值可能在同一轮更新里，
+        // 下一轮再取终点可避免拿到滚动前的旧坐标。
+        DispatchQueue.main.async {
+            self.startExitAnimationNow(pending)
+        }
+    }
+
+    private func startExitAnimationNow(_ pending: PendingExit) {
+        guard pending.token == heroToken,
+              pendingExit?.token == pending.token,
+              var hero,
+              let target = gridImageFrames[pending.url],
+              target.width > 0, target.height > 0 else { return }
+
+        pendingExit = nil
+        hero.endRect = target
+        self.hero = hero
+        withAnimation(theme.animationHero) {
+            heroProgress = 1
+            exitCoverOpacity = 0
+        }
+        scheduleHeroCompletion(token: pending.token)
+    }
+
+    private func scheduleHeroCompletion(token: UUID) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(theme.heroDuration + 0.02))
+            guard heroToken == token else { return }
+            finishHeroTransition()
+        }
+    }
+
+    /// 网格位置迟迟没有回调时直接淡出，避免动画卡在半途。
+    private func scheduleExitTimeout(token: UUID) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(theme.heroDuration))
+            guard heroToken == token, pendingExit?.token == token else { return }
+            pendingExit = nil
+            withAnimation(.easeOut(duration: 0.15)) {
+                heroOpacity = 0
+            }
+            exitCoverOpacity = 0
+            try? await Task.sleep(for: .seconds(0.16))
+            guard heroToken == token else { return }
+            finishHeroTransition()
+        }
+    }
+
+    private func finishHeroTransition() {
+        hero = nil
+        pendingExit = nil
+        isTransitioning = false
+        viewerImageHidden = false
+        heroOpacity = 1
+        exitCoverOpacity = 0
+    }
+
+    /// 过渡使用的图片：优先当前大图解码结果，其次 GIF 首帧，最后网格缩略图。
+    private func heroImage(for file: ImageFile) -> CGImage? {
+        if let image = model.cachedViewerImage(file) {
+            return image
+        }
+        if file.format == .gif, gifClip.url == file.url, let frame = gifClip.frames.first {
+            return frame
+        }
+        return model.cachedThumbnail(file)
+    }
+
+    /// 大图「适合窗口」时的图片显示区域，按与 `viewerMetrics` 相同的方式计算。
+    private func viewerFitRect(for image: CGImage) -> CGRect {
+        let layout = ViewerImageSizing.layoutSize(
+            decodedWidth: image.width,
+            decodedHeight: image.height,
+            source: model.viewerSourceSize
+        )
+        let pad = Double(theme.spacingLG)
+        let fitW = max(Double(contentSize.width) - pad * 2, 1)
+        let fitH = max(Double(contentSize.height) - pad * 2, 1)
+        let fitScale = ZoomMath.fitScale(
+            imageWidth: Double(layout.width),
+            imageHeight: Double(layout.height),
+            viewportWidth: fitW,
+            viewportHeight: fitH
+        )
+        let display = ZoomMath.displayScale(
+            fitScale: fitScale,
+            multiple: model.zoomMultiple(fitScale: fitScale)
+        )
+        let width = Double(layout.width) * display
+        let height = Double(layout.height) * display
+        return CGRect(
+            x: (contentSize.width - width) / 2,
+            y: (contentSize.height - height) / 2,
+            width: width,
+            height: height
+        )
     }
 
     private var toolbarSubtitle: String {
@@ -1052,6 +1350,7 @@ struct ContentView: View {
     private func viewer(_ file: ImageFile) -> some View {
         let _ = model.renderGeneration
         return viewerContent(file)
+            .opacity(viewerImageHidden ? 0 : 1)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(theme.viewerCanvas)
             .contextMenu {
@@ -1249,6 +1548,15 @@ struct ContentView: View {
                 .onChange(of: model.viewerSourceSize) { _, _ in
                     publishViewerLayout(viewerMetrics(imageWidth: imageWidth, imageHeight: imageHeight, viewport: geo.size), viewport: geo.size)
                 }
+                .onChange(of: model.pan) { _, _ in
+                    publishViewerLayout(viewerMetrics(imageWidth: imageWidth, imageHeight: imageHeight, viewport: geo.size), viewport: geo.size)
+                }
+                .onChange(of: imageWidth) { _, _ in
+                    publishViewerLayout(viewerMetrics(imageWidth: imageWidth, imageHeight: imageHeight, viewport: geo.size), viewport: geo.size)
+                }
+                .onChange(of: imageHeight) { _, _ in
+                    publishViewerLayout(viewerMetrics(imageWidth: imageWidth, imageHeight: imageHeight, viewport: geo.size), viewport: geo.size)
+                }
         }
     }
 
@@ -1296,6 +1604,13 @@ struct ContentView: View {
                 viewportHeight: Double(viewport.height),
                 fitScale: metrics.fitScale
             )
+        )
+        // 记录图片在根内容区域的显示位置，退出大图时从这里开始缩小。
+        viewerImageRect = CGRect(
+            x: (viewport.width - metrics.content.width) / 2 + model.pan.x,
+            y: (viewport.height - metrics.content.height) / 2 + model.pan.y,
+            width: metrics.content.width,
+            height: metrics.content.height
         )
     }
 
@@ -1745,6 +2060,7 @@ private struct EventMonitor: NSViewRepresentable {
     var ratingFeedback: RatingFeedbackModel
     var gridZoom: GridZoomController
     var filterMenuPresented: Bool
+    var isTransitioning: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -1763,6 +2079,7 @@ private struct EventMonitor: NSViewRepresentable {
         context.coordinator.ratingFeedback = ratingFeedback
         context.coordinator.gridZoom = gridZoom
         context.coordinator.filterMenuPresented = filterMenuPresented
+        context.coordinator.isTransitioning = isTransitioning
         nsView.coordinator = context.coordinator
     }
 
@@ -1774,6 +2091,7 @@ private struct EventMonitor: NSViewRepresentable {
         var ratingFeedback: RatingFeedbackModel?
         var gridZoom: GridZoomController?
         var filterMenuPresented = false
+        var isTransitioning = false
 
         func handleKeyDown(_ event: NSEvent) -> NSEvent? {
             guard let model else { return event }
@@ -1787,7 +2105,17 @@ private struct EventMonitor: NSViewRepresentable {
             )
             let editingText = NSApp.keyWindow?.firstResponder is NSTextView
             let focus: KeyFocus = editingText ? .keyword : .browser
-            switch interpretKey(chord, focus: focus, mode: model.mode) {
+            let action = interpretKey(chord, focus: focus, mode: model.mode)
+            // 过渡动画期间不接受再次切换模式或换图，避免动画与界面状态错位。
+            if isTransitioning {
+                switch action {
+                case .openViewer, .closeViewer, .move, .moveRow, .openCompare:
+                    return nil
+                default:
+                    break
+                }
+            }
+            switch action {
             case .passThrough:
                 return event
             case .resignKeywordFocus:
@@ -1873,6 +2201,7 @@ private struct EventMonitor: NSViewRepresentable {
 
         func handleMagnify(_ event: NSEvent) -> NSEvent? {
             guard let model else { return event }
+            if isTransitioning { return nil }
             switch model.mode {
             case .viewer:
                 model.applyMagnification(event.magnification, screenLongEdge: screenLongEdge())
@@ -1890,6 +2219,8 @@ private struct EventMonitor: NSViewRepresentable {
 
         func handleScrollWheel(_ event: NSEvent) -> NSEvent? {
             guard let model, let scroll else { return event }
+            // 过渡期间不滚动、不缩放，保证动画终点与目标布局一致。
+            if isTransitioning { return nil }
             if model.mode == .compare {
                 if event.modifierFlags.contains(.command) {
                     // 惯性事件会带上一段手势的余量，混进缩放会突然改变倍率。
